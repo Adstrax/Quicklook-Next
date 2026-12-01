@@ -43,7 +43,10 @@ namespace QuickLook.Plugin.ImageViewer;
 
 public partial class ImagePanel : UserControl, INotifyPropertyChanged, IDisposable
 {
-    private Visibility _backgroundVisibility = Visibility.Visible;
+    // Transparent images must reveal the preview window's Acrylic backdrop. The old checkerboard
+    // tile painted an opaque image-panel background over it, so even a fully transparent PNG looked
+    // like it had a grid behind its pixels.
+    private Visibility _backgroundVisibility = Visibility.Collapsed;
     private ContextObject _contextObject;
     private Point? _dragInitPos;
     private Uri _imageSource;
@@ -799,13 +802,36 @@ public partial class ImagePanel : UserControl, INotifyPropertyChanged, IDisposab
     }
 
     /// <summary>
+    /// Fits explicitly measured content to the scroll viewer's current viewport. The PDF viewer uses
+    /// this after the host has resized and laid out the page: its image source can still reflect the
+    /// previous viewport for one layout pass, which made an A2 page fit the full window and then be
+    /// clipped by the thumbnail column.
+    /// </summary>
+    public void DoZoomToFitToViewport()
+    {
+        if (viewPanelImage?.Source is not { } source ||
+            source.Width <= 0d || source.Height <= 0d)
+            return;
+
+        var viewport = GetViewportSize();
+        if (viewport.Width <= 0d || viewport.Height <= 0d)
+            viewport = new Size(viewPanel.ActualWidth, viewPanel.ActualHeight);
+        if (viewport.Width <= 0d || viewport.Height <= 0d)
+            return;
+
+        var contentSize = new Size(source.Width, source.Height);
+        ZoomToFitFactor = UseLongImageScrolling
+            ? ImageZoom.ImageFitFactor(viewport, contentSize)
+            : ImageZoom.FitFactor(viewport, contentSize);
+        Zoom(ZoomToFitFactor, false, true);
+    }
+
+    /// <summary>
     /// v6.1.2: lets the PDF viewer ask the exact question the fit zoom asks, so
     /// its bitmap is rendered for the same viewport the image will be fitted to.
     /// </summary>
     public double GetZoomToFitFactor(Size contentSize)
-        => ImageZoom.FitFactor(
-            new Size(viewPanel.ActualWidth, viewPanel.ActualHeight),
-            contentSize);
+        => ImageZoom.FitFactor(GetFitViewport(), contentSize);
 
     private void UpdateZoomToFitFactor()
     {
@@ -818,11 +844,7 @@ public partial class ImagePanel : UserControl, INotifyPropertyChanged, IDisposab
         if (viewPanel.ActualWidth <= 0 || viewPanel.ActualHeight <= 0)
             return; // layout not ready yet; SizeChanged will re-run this
 
-        var viewport = UseLongImageScrolling
-            ? new Size(
-                viewPanel.ViewportWidth > 0d ? viewPanel.ViewportWidth : viewPanel.ActualWidth,
-                viewPanel.ViewportHeight > 0d ? viewPanel.ViewportHeight : viewPanel.ActualHeight)
-            : new Size(viewPanel.ActualWidth, viewPanel.ActualHeight);
+        var viewport = GetFitViewport();
 
         ZoomToFitFactor = UseLongImageScrolling
             ? ImageZoom.ImageFitFactor(
@@ -831,6 +853,22 @@ public partial class ImagePanel : UserControl, INotifyPropertyChanged, IDisposab
             : ImageZoom.FitFactor(
                 viewport,
                 new Size(viewPanelImage.Source.Width, viewPanelImage.Source.Height));
+    }
+
+    /// <summary>
+    /// The scroll viewer's content area excludes its scrollbars and is the only region a fitted
+    /// page can occupy without being clipped. ActualWidth can still describe the pre-scrollbar
+    /// layout during the first PDF pass, so prefer the realised viewport.
+    /// </summary>
+    private Size GetFitViewport()
+    {
+        var width = viewPanel.ViewportWidth > 0d && !double.IsNaN(viewPanel.ViewportWidth)
+            ? viewPanel.ViewportWidth
+            : viewPanel.ActualWidth;
+        var height = viewPanel.ViewportHeight > 0d && !double.IsNaN(viewPanel.ViewportHeight)
+            ? viewPanel.ViewportHeight
+            : viewPanel.ActualHeight;
+        return new Size(width, height);
     }
 
     public void ResetZoom()

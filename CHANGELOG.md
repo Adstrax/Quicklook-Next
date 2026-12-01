@@ -7,6 +7,34 @@
 > - **3.x and earlier** get one line per release here (closely related releases share a line); their
 >   detailed notes are kept in [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md).
 
+## QuickLook-Next 7.2.0
+
+### More reliable preview positioning and faster visual feedback
+
+7.2.0 fixes desktop routing for files with the same display name and tightens PDF,
+image and initial-window rendering without changing the existing preview workflow.
+
+- **Same-name desktop previews work again:** middle-clicking a desktop file remains
+  reliable when Explorer hides extensions and a PDF and DOCX share the same display
+  name. The desktop shell view now resolves the item at the clicked icon position,
+  with a short bounded retry for Explorer's transient startup state.
+- **PDF pages use the available reading area:** page and thumbnail-rail sizing are
+  calculated separately, so A2, A4 and portrait pages fit the right-hand viewer
+  without the rail shrinking the page or leaving unnecessary margins. The thumbnail
+  rail stays at its intended width, and the first rendered page is fitted again
+  after the final layout pass.
+- **Common previews reveal less loading UI:** the preview window stays off-screen
+  until its content has supplied a usable size, and the spinner waits 300 ms before
+  appearing. Fast local previews now open without the placeholder surface or a
+  spinner flash, while genuinely slow files still show progress.
+- **Transparent images show the real backdrop:** the image panel no longer paints an
+  opaque checkerboard behind transparent PNGs, so their transparency correctly
+  reveals the Acrylic preview surface.
+- **Version labels are clearer:** the tray menu displays the application version
+  with an uppercase `V`, matching the rest of the interface.
+- **Validation:** Release build completed with 0 warnings and 0 errors; all
+  457 automated tests and the runtime footprint check passed.
+
 ## QuickLook-Next 7.1.3
 
 ### Better previews for ultra-thin images

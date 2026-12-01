@@ -584,7 +584,7 @@ internal static class QuickLookNext
         // The desktop is a folder view as well - its icons are items like any other folder's - but it is
         // not one of ShellWindows' browser windows.
         if (IsDesktopRoot(root))
-            return ReadDesktopItem(hitName, out report);
+            return ReadDesktopItem(hitName, x, y, hitBounds, uiaItemIndex, out report);
 
         var browsers = FindShellBrowsers(out _);
         try
@@ -646,7 +646,8 @@ internal static class QuickLookNext
     /// Virtual desktop items (This PC and the like) have no path and are simply left to Explorer.
     /// </para>
     /// </summary>
-    private static string ReadDesktopItem(string hitName, out string report)
+    private static string ReadDesktopItem(string hitName, int screenX, int screenY,
+        System.Windows.Rect hitBounds, int uiaItemIndex, out string report)
     {
         report = string.Empty;
 
@@ -683,8 +684,98 @@ internal static class QuickLookNext
             }
         }
 
-        report = $"the desktop has no item called \"{hitName}\"";
+        // A display name can identify more than one desktop icon. In particular Explorer hides both
+        // ".docx" and ".pdf", so "paper" names two different files. The desktop is hosted by the same
+        // shell view as a folder, but it is not listed by ShellWindows' normal browser enumeration.
+        // Ask for its desktop browser explicitly and let the folder-view item positions disambiguate it.
+        var resolution = string.Empty;
+
+        // The desktop browser registration can miss a request while Explorer is updating it. A small,
+        // bounded retry avoids giving the middle click back for an otherwise resolvable display name.
+        for (var attempt = 0; attempt < 3; attempt++)
+        {
+            var resolved = ReadDesktopItemAtPoint(hitName, screenX, screenY, hitBounds, uiaItemIndex,
+                out var attemptResolution);
+            if (!string.IsNullOrEmpty(attemptResolution))
+                resolution = attemptResolution;
+
+            if (!string.IsNullOrEmpty(resolved))
+            {
+                report = $"hit=\"{hitName}\" on the desktop" +
+                         (string.IsNullOrEmpty(resolution) ? string.Empty : $"; {resolution}");
+                return ResolveShortcut(resolved);
+            }
+
+            if (attempt < 2)
+                System.Threading.Thread.Sleep(20);
+        }
+
+        report = $"the desktop has no unambiguously matched item called \"{hitName}\"" +
+                 (string.IsNullOrEmpty(resolution) ? string.Empty : $"; {resolution}");
         return string.Empty;
+    }
+
+    private static string ReadDesktopItemAtPoint(string hitName, int screenX, int screenY,
+        System.Windows.Rect hitBounds, int uiaItemIndex, out string resolution)
+    {
+        resolution = string.Empty;
+        IShellWindows shellWindows = null;
+        object desktopDispatch = null;
+        IShellBrowser browser = null;
+        var emptyVariant = IntPtr.Zero;
+
+        try
+        {
+            shellWindows = (IShellWindows)Activator.CreateInstance(
+                Type.GetTypeFromCLSID(CLSID_ShellWindows));
+
+            emptyVariant = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(VARIANT)));
+            Marshal.WriteInt16(emptyVariant, 0, 0);
+            Marshal.WriteInt16(emptyVariant, 2, 0);
+            Marshal.WriteInt16(emptyVariant, 4, 0);
+            Marshal.WriteInt16(emptyVariant, 6, 0);
+            Marshal.WriteIntPtr(emptyVariant + 8, IntPtr.Zero);
+            Marshal.WriteIntPtr(emptyVariant + 16, IntPtr.Zero);
+
+            var hr = shellWindows.FindWindowSW(emptyVariant, emptyVariant,
+                SWC_DESKTOP, out _, SWFO_NEEDDISPATCH, out var desktopDispatchPtr);
+            if (hr != S_OK || desktopDispatchPtr == IntPtr.Zero)
+            {
+                resolution = $"the desktop shell route returned 0x{hr:X8}";
+                return string.Empty;
+            }
+
+            desktopDispatch = Marshal.GetObjectForIUnknown(desktopDispatchPtr);
+            var provider = (IServiceProvider)desktopDispatch;
+            var browserIid = IID_IShellBrowser;
+            hr = provider.QueryService(ref browserIid, ref browserIid, out var browserPtr);
+            if (hr != S_OK || browserPtr == IntPtr.Zero)
+            {
+                resolution = $"the desktop shell did not provide a folder browser (0x{hr:X8})";
+                return string.Empty;
+            }
+
+            browser = (IShellBrowser)Marshal.GetObjectForIUnknown(browserPtr);
+            return ReadItemPathByName(browser, hitName, screenX, screenY, hitBounds, uiaItemIndex,
+                out _, out _, out resolution);
+        }
+        catch (Exception e)
+        {
+            Debug.WriteLine(e);
+            resolution = $"the desktop shell route failed: {e.GetBaseException().Message}";
+            return string.Empty;
+        }
+        finally
+        {
+            if (browser != null)
+                Marshal.ReleaseComObject(browser);
+            if (desktopDispatch != null)
+                Marshal.ReleaseComObject(desktopDispatch);
+            if (shellWindows != null)
+                Marshal.ReleaseComObject(shellWindows);
+            if (emptyVariant != IntPtr.Zero)
+                Marshal.FreeHGlobal(emptyVariant);
+        }
     }
 
     private static bool IsWindowUnderPoint(IntPtr browserWindow, IntPtr root)

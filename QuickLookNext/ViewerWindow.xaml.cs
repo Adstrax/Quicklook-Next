@@ -60,6 +60,10 @@ public partial class ViewerWindow : Window
     private int _lastCursorY;
     private bool _hasLastCursor;
     private bool _warmShown;
+    // The warm window is already loaded off-screen. Keep it there until the first preview has
+    // either measured its content or crossed the progress threshold, instead of briefly showing
+    // the placeholder 800x600 surface and then resizing it to the final file.
+    private bool _warmWindowAwaitingReveal;
     // v1.3.1: the window is created as a layered window when the user's
     // backdrop is an acrylic material on Win11, so the WCA acrylic renders
     // from the very first frame (see ShouldUseLayeredAcrylic).
@@ -76,6 +80,7 @@ public partial class ViewerWindow : Window
     // bar is hidden only once the cursor has left the top zone.
     private bool _topBarShown;
     private DispatcherTimer _topBarHideTimer;
+    private readonly DispatcherTimer _busyIndicatorDelayTimer;
     // v1.3.5: last WCA acrylic result, reported by DiagnoseBackdrop so the
     // smoke tests can assert the acrylic call really succeeded.
     private bool _lastAcrylicOk;
@@ -117,6 +122,14 @@ public partial class ViewerWindow : Window
 
         InitializeComponent();
         App.RecordStartupPhase("viewer-ctor-xaml");
+
+        _busyIndicatorDelayTimer = new DispatcherTimer(
+            DispatcherPriority.Background,
+            Dispatcher)
+        {
+            Interval = TimeSpan.FromMilliseconds(BusyIndicatorPolicy.DelayMilliseconds),
+        };
+        _busyIndicatorDelayTimer.Tick += OnBusyIndicatorDelayElapsed;
 
         // v1.2.1: start with the user's saved light/dark choice (None = follow system).
         ContextObject.Theme = (Themes)SettingHelper.Get(
@@ -171,6 +184,8 @@ public partial class ViewerWindow : Window
             Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
             StopTopBarPolling();
             StopTopBarHideWatch();
+            StopBusyIndicatorDelay();
+            _busyIndicatorDelayTimer.Tick -= OnBusyIndicatorDelayElapsed;
         };
 
         buttonTop.Click += (_, _) =>
@@ -288,6 +303,7 @@ public partial class ViewerWindow : Window
 
         var restoreActivated = ShowActivated;
         ShowActivated = false;
+        Opacity = 0d;
         Left = -32000;
         Top = -32000;
         Show();

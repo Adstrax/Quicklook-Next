@@ -295,7 +295,15 @@ public sealed class Plugin : IViewer
 
     private void ResizeWindowToContent(ContextObject context)
     {
-        context.SetPreferredSizeFit(_pdfControl.GetDesiredControlSize(), 0.9);
+        var desktop = context.HostDesktopSize;
+        if (desktop.Width <= 0d || desktop.Height <= 0d)
+            desktop = WindowHelper.GetCurrentDesktopSize();
+
+        context.PreferredSize = PdfWindowSizing.FitPageAndRail(
+            _pdfControl.GetDesiredControlSize(),
+            desktop,
+            0.9d,
+            _pdfControl.TotalPages > 1);
 
         // v3.31.0: ask the host through the public ContextObject API instead of
         // reflecting into QuickLookNext.ViewerWindow's private

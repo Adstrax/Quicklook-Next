@@ -320,6 +320,14 @@ public partial class ViewerWindow
         if (!IsLoaded || WindowState == WindowState.Maximized)
             return;
 
+        // A plugin that measures asynchronously can reveal the real preview window as soon as its
+        // content size is known, without waiting for the first bitmap/frame to finish rendering.
+        if (_warmWindowAwaitingReveal)
+        {
+            RevealWarmWindow();
+            return;
+        }
+
         // v5.0.10 (#827): the plugin measured its content for the monitor the
         // preview was opened on, and this window is that window - keep it on
         // that screen instead of letting it grow past the edges.
@@ -485,6 +493,7 @@ public partial class ViewerWindow
     internal void UnloadPlugin()
     {
         QuiescePreview();
+        StopBusyIndicatorDelay();
 
         // Anything queued by the preview being replaced is no longer allowed to render.
         _showGate.Invalidate();
@@ -597,42 +606,15 @@ public partial class ViewerWindow
         ContextObject.ColorProfileName = DisplayDeviceHelper.GetMonitorColorProfileFromWindow(this);
         App.RecordPreviewPhase("color-profile", path);
 
-        // v1.2.27: show the window right away (before the potentially slow
-        // Prepare) so previews feel instant. Prepare can still block briefly,
-        // but the window is already on screen.
-        // v1.2.36: after the off-screen warm-up the window is already
-        // "visible"; still run the initial centering, but as a new-window
-        // placement so it lands on screen centered, not on the warm-up spot.
-        if (!IsVisible || _warmShown)
+        // Load the preview surface off-screen first. It is moved on-screen as soon as a plugin has
+        // measured the content, so the placeholder 800x600 window is never exposed and the final
+        // content does not have to wait for its first rendered frame.
+        if (!IsVisible)
+            WarmUp();
+
+        if (_warmShown)
         {
-            if (_customWindowSize != Size.Empty)
-            {
-                PositionWindow(_customWindowSize);
-            }
-            else
-            {
-                ContextObject.PreferredSize = new Size(800, 600);
-                PositionWindow(ComputeWindowSize(clampToDesktop: true));
-            }
-
-            _warmShown = false;
-
-            if (!IsVisible)
-            {
-                var showTiming = Stopwatch.StartNew();
-                // v5.3.0: also honours the system's animation setting - see Helpers.Motion.
-                if (!Helpers.Motion.WindowTransitionsEnabled)
-                    this.ShowWithoutTransition();
-                else
-                    Show();
-
-                if (App.IsTimingEnabled)
-                {
-                    App.RecordPreviewPhase(
-                        $"show-detail visible={IsVisible} ms={showTiming.Elapsed.TotalMilliseconds:0.0}",
-                        path);
-                }
-            }
+            _warmWindowAwaitingReveal = true;
         }
 
         App.RecordPreviewPhase("positioned", path);
@@ -661,6 +643,14 @@ public partial class ViewerWindow
         }
 
         App.RecordPreviewPhase("prepared", path);
+
+        // Most plugins know their exact preview size after Prepare. Reveal at that size before View
+        // starts doing slower decode/parse work. PDF deliberately keeps the host default until its
+        // document parser supplies the page size through ApplyPreferredSizeNow.
+        if (_warmWindowAwaitingReveal &&
+            (_customWindowSize != Size.Empty ||
+             ContextObject.PreferredSize != new Size(800, 600)))
+            RevealWarmWindow();
 
         if (ContextObject.IsBlocked)
         {

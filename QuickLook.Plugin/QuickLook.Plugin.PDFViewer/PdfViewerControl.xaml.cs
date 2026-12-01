@@ -106,6 +106,7 @@ public partial class PdfViewerControl : UserControl, INotifyPropertyChanged, IDi
     // above the fit size means those last few pixels are a downscale instead of a
     // visibly soft page followed by a sharper repaint.
     private const double FirstPageOverscan = 1.25d;
+    private bool _initialPageFitPending;
 
     public PdfViewerControl()
     {
@@ -136,6 +137,7 @@ public partial class PdfViewerControl : UserControl, INotifyPropertyChanged, IDi
         pagePanel.ZoomChanged += ReRenderCurrentPageDelayed;
         pagePanel.ImageScrolled += NavigatePage;
         pagePanel.ViewChanged += OnPageViewChanged;
+        SizeChanged += OnViewerSizeChanged;
     }
 
     public IReadOnlyList<int> PageThumbnails { get; private set; } = PdfPageIndexList.Empty;
@@ -166,6 +168,7 @@ public partial class PdfViewerControl : UserControl, INotifyPropertyChanged, IDi
             pagePanel.ZoomChanged -= ReRenderCurrentPageDelayed;
             pagePanel.ImageScrolled -= NavigatePage;
             pagePanel.ViewChanged -= OnPageViewChanged;
+            SizeChanged -= OnViewerSizeChanged;
         }
 
         _sharpTileTimer.Stop();
@@ -502,6 +505,7 @@ public partial class PdfViewerControl : UserControl, INotifyPropertyChanged, IDi
         if (fitOnComplete)
         {
             pagePanel.DoZoomToFit();
+            ScheduleInitialPageFit();
         }
         else
         {
@@ -968,6 +972,45 @@ public partial class PdfViewerControl : UserControl, INotifyPropertyChanged, IDi
         return pagePanel.GetZoomToFitFactor(new Size(size.Width, size.Height));
     }
 
+    private void OnViewerSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (_initialPageFitPending)
+            ScheduleInitialPageFit();
+    }
+
+    private void ScheduleInitialPageFit()
+    {
+        if (!_pdfLoaded)
+            return;
+
+        _initialPageFitPending = true;
+        Dispatcher.BeginInvoke(new Action(() =>
+        {
+            if (!_pdfLoaded || CurrentPage < 0 || CurrentPage >= TotalPages)
+            {
+                _initialPageFitPending = false;
+                return;
+            }
+
+            // The first fit can happen while the thumbnail column is being realised. Fit once more
+            // after that layout pass, using the scroll viewer's final viewport rather than its
+            // pre-resize size.
+            UpdateLayout();
+            FitCurrentPageToViewport();
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (_pdfLoaded && CurrentPage >= 0 && CurrentPage < TotalPages)
+                    FitCurrentPageToViewport();
+                _initialPageFitPending = false;
+            }), DispatcherPriority.Render);
+        }), DispatcherPriority.Loaded);
+    }
+
+    private void FitCurrentPageToViewport()
+    {
+        pagePanel.DoZoomToFitToViewport();
+    }
+
     private void FinishFirstPage()
     {
         _awaitingFirstPage = false;
@@ -1030,10 +1073,7 @@ public partial class PdfViewerControl : UserControl, INotifyPropertyChanged, IDi
             size.Height = Math.Max(size.Height, p.Height);
         });
 
-        if (pdf.PageCount > 1)
-            size.Width += /*listThumbnails.ActualWidth*/ 180;
-
-        return new Size(size.Width * 3, size.Height * 3);
+        return size;
     }
 
     public void LoadPdf(string path, string password = null)
@@ -1089,6 +1129,7 @@ public partial class PdfViewerControl : UserControl, INotifyPropertyChanged, IDi
         _deferPageRender = false;
         _initPage = true;
         _awaitingFirstPage = true;
+        _initialPageFitPending = true;
         ReRenderCurrentPage(fitOnComplete: true);
     }
 
