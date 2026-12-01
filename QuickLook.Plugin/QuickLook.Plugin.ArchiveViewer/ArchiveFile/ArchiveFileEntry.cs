@@ -70,7 +70,7 @@ public class ArchiveFileEntry : IComparable<ArchiveFileEntry>, INotifyPropertyCh
         Children.Keys.Where(entry => entry.IsFolder);
     public string DisplayPath => string.IsNullOrWhiteSpace(ArchivePath)
         ? Name ?? string.Empty
-        : ArchivePath.Replace('/', '\\');
+        : QuickLook.Plugin.ArchiveViewer.ArchiveFile.ArchivePath.Normalize(ArchivePath);
 
     public event PropertyChangedEventHandler PropertyChanged;
 

@@ -1,4 +1,4 @@
-﻿// Copyright © 2017-2026 QL-Win Contributors
+// Copyright © 2017-2026 QL-Win Contributors
 //
 // This file is part of QuickLookNext program.
 //
@@ -6,242 +6,242 @@
 // it under the terms of the GNU General Public License as published by
 // the Free Software Foundation, either version 3 of the License, or
 // (at your option) any later version.
-//
-// This program is distributed in the hope that it will be useful,
-// but WITHOUT ANY WARRANTY; without even the implied warranty of
-// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-// GNU General Public License for more details.
-//
-// You should have received a copy of the GNU General Public License
-// along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 using ImageMagick;
-using ImageMagick.Formats;
 using QuickLook.Common.Helpers;
 using QuickLook.Common.Plugin;
+using QuickLook.Plugin.ImageViewer.Helpers;
 using System;
-using System.Drawing;
-using System.Drawing.Imaging;
+using System.Collections.Generic;
 using System.IO;
-using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
-using System.Windows.Media;
+using System.Windows.Media.Animation;
 using System.Windows.Media.Imaging;
 
 namespace QuickLook.Plugin.ImageViewer.AnimatedImage.Providers;
 
-internal class WebPProvider : ImageMagickProvider
+/// <summary>
+/// Decodes static WebP through the regular ImageMagick path and installs a WPF frame animator
+/// for multi-frame files. Encoded PNG frame data stays in memory; only the frame currently needed
+/// by the viewer is decoded, so closing or switching the preview does not leave a playback thread
+/// and a second set of full-size GDI bitmaps behind.
+/// </summary>
+internal sealed class WebPProvider : ImageMagickProvider
 {
-    private bool _isPlaying;
+    private readonly object _sync = new();
+    private List<WebPFrame> _frames;
+    private Size _naturalSize;
+    private bool _animationFailed;
+    private bool _disposed;
+    private bool _prepared;
 
-    public WebPProvider(Uri path, MetaProvider meta, ContextObject contextObject) : base(path, meta, contextObject)
+    public WebPProvider(Uri path, MetaProvider meta, ContextObject contextObject)
+        : base(path, meta, contextObject)
     {
     }
 
-    public override Task<BitmapSource> GetRenderedFrame(int index)
+    public override Task<BitmapSource> GetThumbnail(Size renderSize)
+        => GetThumbnail(renderSize, CancellationToken.None);
+
+    public override Task<BitmapSource> GetThumbnail(
+        Size renderSize, CancellationToken cancellationToken)
     {
         return new Task<BitmapSource>(() =>
         {
-            var settings = new MagickReadSettings
-            {
-                BackgroundColor = MagickColors.None,
-                Defines = new DngReadDefines
-                {
-                    OutputColor = DngOutputColor.SRGB,
-                    UseCameraWhiteBalance = true,
-                    DisableAutoBrightness = false,
-                }
-            };
+            if (cancellationToken.IsCancellationRequested || IsDisposed)
+                return null;
 
             try
             {
-                // Unfortunately we only support Animated WebP on x64 platforms
-                if (Environment.Is64BitProcess)
-                {
-                    var layers = MagickImageInfo.ReadCollection(Path.LocalPath);
-                    int count = layers.Count();
-
-                    // Animated WebP image
-                    if (count > 1)
-                    {
-                        return AnimatedWebP(Path.LocalPath);
-                    }
-                    else
-                    {
-                        return base.GetRenderedFrame();
-                    }
-                }
-
-                return base.GetRenderedFrame();
+                if (PrepareAnimation())
+                    return DecodeFrame(
+                        _frames[0].PngData, renderSize, _naturalSize, cancellationToken);
             }
             catch (Exception e)
             {
                 ProcessHelper.WriteLog(e.ToString());
-                return null!;
+                ResetAnimation();
             }
+
+            return GetStaticThumbnail(renderSize, cancellationToken);
         });
     }
 
-    public override void Pause()
+    public override Task<BitmapSource> GetRenderedFrame(int index)
+        => GetRenderedFrame(index, CancellationToken.None);
+
+    public override Task<BitmapSource> GetRenderedFrame(
+        int index, CancellationToken cancellationToken)
     {
-        _isPlaying = false;
+        return new Task<BitmapSource>(() =>
+        {
+            if (cancellationToken.IsCancellationRequested || IsDisposed)
+                return null;
+
+            try
+            {
+                if (!PrepareAnimation() || _animationFailed)
+                    return GetStaticFrame(index, cancellationToken);
+
+                if (index < 0 || index >= _frames.Count)
+                    return null;
+
+                return DecodeFrame(
+                    _frames[index].PngData,
+                    DecodePixelLimit.Limit(_naturalSize),
+                    _naturalSize,
+                    cancellationToken);
+            }
+            catch (Exception e)
+            {
+                ProcessHelper.WriteLog(e.ToString());
+                _animationFailed = true;
+                return null;
+            }
+        });
     }
 
     public override void Dispose()
     {
-        _isPlaying = false;
+        lock (_sync)
+        {
+            _disposed = true;
+            _frames = null;
+        }
+
         base.Dispose();
     }
 
-    private BitmapSource AnimatedWebP(string fileName)
+    private bool PrepareAnimation()
     {
-        using var collection = new MagickImageCollection(fileName);
-        collection.Coalesce();
-
-        var frames = collection.Select(frame =>
+        lock (_sync)
         {
-            var durationMs = frame.AnimationDelay > 0 ? frame.AnimationDelay * 10 : 100;
-            frame.Format = MagickFormat.Png;
-            using var stream = new MemoryStream(frame.ToByteArray());
-            return (Bitmap: ToArgb32(new Bitmap(stream)), Duration: TimeSpan.FromMilliseconds(durationMs));
-        }).ToList();
+            if (_prepared)
+                return _frames is { Count: > 1 };
 
-        var writeableBitmap = Application.Current.Dispatcher.Invoke(() =>
-        {
-            return frames[0].Bitmap.ToWriteableBitmap();
-        });
+            _prepared = true;
+            using var collection = new MagickImageCollection(Path.LocalPath);
+            if (collection.Count <= 1)
+                return false;
 
-        _isPlaying = true;
-        _ = Task.Factory.StartNew(() =>
-        {
-            try
+            collection.Coalesce();
+            var frames = new List<WebPFrame>(collection.Count);
+            var animator = new Int32AnimationUsingKeyFrames
             {
-                while (_isPlaying)
-                {
-                    foreach (var frame in frames)
-                    {
-                        if (!_isPlaying) break;
+                RepeatBehavior = RepeatBehavior.Forever,
+            };
+            var wallclock = TimeSpan.Zero;
 
-                        writeableBitmap.Dispatcher.Invoke(() =>
-                        {
-                            frame.Bitmap.CopyToWriteableBitmap(writeableBitmap);
-                        });
-
-                        Thread.Sleep((int)frame.Duration.TotalMilliseconds);
-                    }
-                }
-            }
-            finally
+            for (var index = 0; index < collection.Count; index++)
             {
-                foreach (var frame in frames)
-                    frame.Bitmap.Dispose();
+                var image = collection[index];
+                var delay = TimeSpan.FromMilliseconds(
+                    WebPFrameTiming.NormalizeDelayMilliseconds(image.AnimationDelay));
+                image.Format = MagickFormat.Png;
+                frames.Add(new WebPFrame(image.ToByteArray(), delay));
+                animator.KeyFrames.Add(
+                    new DiscreteInt32KeyFrame(index, KeyTime.FromTimeSpan(wallclock)));
+                wallclock += delay;
             }
-        }, TaskCreationOptions.LongRunning);
 
-        return writeableBitmap;
+            _naturalSize = new Size(collection[0].Width, collection[0].Height);
+            _frames = frames;
+            _animationFailed = false;
+            Animator = animator;
+            return frames.Count > 1;
+        }
     }
 
-    /// <summary>
-    /// v5.6.13: GDI+ hands back whatever the PNG inside the frame was encoded as, and a frame with few
-    /// colours comes back indexed - which <see cref="Extension.ToWriteableBitmap"/> cannot map to a WPF
-    /// pixel format. The frame is drawn into a 32-bit ARGB bitmap first. Without this, an animated WebP
-    /// (or any of its frames) with few colours threw NotSupportedException, the frame came back null and
-    /// the preview showed nothing but its own background.
-    /// </summary>
-    private static Bitmap ToArgb32(Bitmap bitmap)
+    private void ResetAnimation()
     {
-        if (bitmap.PixelFormat == System.Drawing.Imaging.PixelFormat.Format32bppArgb)
-            return bitmap;
-
-        var copy = new Bitmap(bitmap.Width, bitmap.Height, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
-        copy.SetResolution(bitmap.HorizontalResolution, bitmap.VerticalResolution);
-
-        using (var graphics = Graphics.FromImage(copy))
-            graphics.DrawImageUnscaled(bitmap, 0, 0);
-
-        bitmap.Dispose();
-        return copy;
-    }
-}
-
-file static class Extension
-{
-    public static WriteableBitmap ToWriteableBitmap(this Bitmap bitmap)
-    {
-        if (bitmap == null) throw new ArgumentNullException(nameof(bitmap));
-
-        var pixelFormat = bitmap.PixelFormat;
-        var width = bitmap.Width;
-        var height = bitmap.Height;
-
-        var wpfPixelFormat = pixelFormat switch
+        lock (_sync)
         {
-            System.Drawing.Imaging.PixelFormat.Format32bppArgb => PixelFormats.Bgra32,
-            System.Drawing.Imaging.PixelFormat.Format24bppRgb => PixelFormats.Bgr24,
-            _ => throw new NotSupportedException($"Unsupported PixelFormat: {pixelFormat}")
-        };
-
-        var writeableBitmap = new WriteableBitmap(width, height, 96, 96, wpfPixelFormat, null);
-
-        var bitmapData = bitmap.LockBits(
-            new Rectangle(0, 0, width, height),
-            ImageLockMode.ReadOnly,
-            pixelFormat);
-
-        try
-        {
-            writeableBitmap.Lock();
-            unsafe
-            {
-                Buffer.MemoryCopy(
-                    source: bitmapData.Scan0.ToPointer(),
-                    destination: writeableBitmap.BackBuffer.ToPointer(),
-                    destinationSizeInBytes: writeableBitmap.BackBufferStride * height,
-                    sourceBytesToCopy: bitmapData.Stride * height);
-            }
-
-            writeableBitmap.AddDirtyRect(new Int32Rect(0, 0, width, height));
+            _frames = null;
+            _animationFailed = true;
+            Animator = null;
         }
-        finally
-        {
-            bitmap.UnlockBits(bitmapData);
-            writeableBitmap.Unlock();
-        }
-
-        return writeableBitmap;
     }
 
-    public static void CopyToWriteableBitmap(this Bitmap bitmap, WriteableBitmap writeableBitmap)
+    private BitmapSource GetStaticThumbnail(
+        Size renderSize, CancellationToken cancellationToken)
     {
-        var pixelFormat = bitmap.PixelFormat;
-        var width = bitmap.Width;
-        var height = bitmap.Height;
+        var task = base.GetThumbnail(renderSize, cancellationToken);
+        task.Start();
+        return task.GetAwaiter().GetResult();
+    }
 
-        var bitmapData = bitmap.LockBits(
-            new Rectangle(0, 0, width, height),
-            ImageLockMode.ReadOnly,
-            pixelFormat);
+    private BitmapSource GetStaticFrame(
+        int index, CancellationToken cancellationToken)
+    {
+        var task = base.GetRenderedFrame(index, cancellationToken);
+        task.Start();
+        return task.GetAwaiter().GetResult();
+    }
 
-        try
+    private static BitmapSource DecodeFrame(
+        byte[] pngData,
+        Size requestedSize,
+        Size naturalSize,
+        CancellationToken cancellationToken)
+    {
+        if (cancellationToken.IsCancellationRequested)
+            return null;
+
+        using var stream = new MemoryStream(pngData, writable: false);
+        var image = new BitmapImage();
+        image.BeginInit();
+        image.CacheOption = BitmapCacheOption.OnLoad;
+        image.CreateOptions = BitmapCreateOptions.IgnoreImageCache;
+
+        var decodeSize = RequestedDecodeSize(requestedSize, naturalSize);
+        if (!decodeSize.IsEmpty)
         {
-            writeableBitmap.Lock();
-            unsafe
-            {
-                Buffer.MemoryCopy(
-                    source: bitmapData.Scan0.ToPointer(),
-                    destination: writeableBitmap.BackBuffer.ToPointer(),
-                    destinationSizeInBytes: writeableBitmap.BackBufferStride * height,
-                    sourceBytesToCopy: bitmapData.Stride * height);
-            }
+            image.DecodePixelWidth = Math.Max(1, (int)Math.Round(decodeSize.Width));
+            image.DecodePixelHeight = Math.Max(1, (int)Math.Round(decodeSize.Height));
+        }
 
-            writeableBitmap.AddDirtyRect(new Int32Rect(0, 0, width, height));
-        }
-        finally
+        image.EndInit();
+        ImageHelper.DpiHack(image);
+        image.Freeze();
+        return cancellationToken.IsCancellationRequested ? null : image;
+    }
+
+    private static Size RequestedDecodeSize(Size requested, Size natural)
+    {
+        if (requested.IsEmpty ||
+            requested.Width <= 0d ||
+            requested.Height <= 0d ||
+            double.IsNaN(requested.Width) ||
+            double.IsNaN(requested.Height))
+            return Size.Empty;
+
+        if (natural.IsEmpty ||
+            natural.Width <= 0d ||
+            natural.Height <= 0d)
+            return Size.Empty;
+
+        var scale = Math.Min(
+            1d,
+            Math.Min(requested.Width / natural.Width, requested.Height / natural.Height));
+        return new Size(
+            Math.Max(1d, Math.Round(natural.Width * scale)),
+            Math.Max(1d, Math.Round(natural.Height * scale)));
+    }
+
+    private bool IsDisposed
+    {
+        get
         {
-            bitmap.UnlockBits(bitmapData);
-            writeableBitmap.Unlock();
+            lock (_sync)
+                return _disposed;
         }
+    }
+
+    private sealed class WebPFrame(byte[] pngData, TimeSpan delay)
+    {
+        public byte[] PngData { get; } = pngData;
+        public TimeSpan Delay { get; } = delay;
     }
 }

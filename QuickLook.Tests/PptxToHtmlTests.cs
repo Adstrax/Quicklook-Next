@@ -140,6 +140,15 @@ internal class PptxToHtmlTests : SettingsFixture
                     StringComparison.Ordinal),
                 "precomputed SmartArt drawings render their shapes and text coordinates");
             Assert.True(
+                content.Html.Contains("class=\"smartart-data\"", StringComparison.Ordinal) &&
+                content.Html.Contains("class=\"smartart-data-card\"", StringComparison.Ordinal) &&
+                content.Html.Contains(">Strategy<", StringComparison.Ordinal) &&
+                content.Html.Contains(">Delivery<", StringComparison.Ordinal) &&
+                content.Html.Contains(
+                    ".smartart-data-card{display:flex",
+                    StringComparison.Ordinal),
+                "diagram data remains readable when its precomputed drawing is unavailable");
+            Assert.True(
                 content.Html.Contains("background:linear-gradient(", StringComparison.Ordinal) &&
                 content.Html.Contains("border-radius:50%", StringComparison.Ordinal),
                 "gradient fills and preset geometry survive conversion");
@@ -523,6 +532,22 @@ internal class PptxToHtmlTests : SettingsFixture
                       </a:xfrm>
                     </p:spPr>
                   </p:pic>
+                  <p:graphicFrame>
+                    <p:nvGraphicFramePr>
+                      <p:cNvPr id="4" name="Data-only SmartArt"/>
+                      <p:cNvGraphicFramePr/><p:nvPr/>
+                    </p:nvGraphicFramePr>
+                    <p:xfrm>
+                      <a:off x="4572000" y="914400"/>
+                      <a:ext cx="3657600" cy="1828800"/>
+                    </p:xfrm>
+                    <a:graphic>
+                      <a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/diagram">
+                        <dgm:relIds xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram"
+                            r:dm="rId3"/>
+                      </a:graphicData>
+                    </a:graphic>
+                  </p:graphicFrame>
                 </p:spTree>
               </p:cSld>
             </p:sld>
@@ -540,6 +565,9 @@ internal class PptxToHtmlTests : SettingsFixture
               <Relationship Id="rId2"
                   Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout"
                   Target="../slideLayouts/slideLayout1.xml"/>
+              <Relationship Id="rId3"
+                  Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/diagramData"
+                  Target="../diagrams/data1.xml"/>
             </Relationships>
             """);
         Add(
@@ -803,6 +831,25 @@ internal class PptxToHtmlTests : SettingsFixture
                 </dsp:sp>
               </dsp:spTree>
             </dsp:drawing>
+            """);
+        Add(
+            archive,
+            "ppt/diagrams/data1.xml",
+            """
+            <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+            <dgm:dataModel
+                xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram"
+                xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+              <dgm:ptLst>
+                <dgm:pt type="doc"><dgm:prSet/></dgm:pt>
+                <dgm:pt type="node">
+                  <dgm:t><a:p><a:r><a:t>Strategy</a:t></a:r></a:p></dgm:t>
+                </dgm:pt>
+                <dgm:pt type="node">
+                  <dgm:t><a:p><a:r><a:t>Delivery</a:t></a:r></a:p></dgm:t>
+                </dgm:pt>
+              </dgm:ptLst>
+            </dgm:dataModel>
             """);
 
         var image = Convert.FromBase64String(

@@ -19,6 +19,7 @@
         <RootNamespace>QuickLook.Tests</RootNamespace>
         <LangVersion>latest</LangVersion>
         <UseWPF>true</UseWPF>
+        <UseWindowsForms>true</UseWindowsForms>
         <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
         <IsPackable>false</IsPackable>
         <PlatformTarget>AnyCPU</PlatformTarget>
@@ -35,6 +36,7 @@
         -->
         <ProjectReference Include="..\QuickLook.Plugin.Shared\QuickLook.Plugin.Shared.csproj" />
         <ProjectReference Include="..\QuickLook.Plugin\QuickLook.Plugin.OfficeViewer\QuickLook.Plugin.OfficeViewer.csproj" />
+        <ProjectReference Include="..\QuickLook.Plugin\QuickLook.Plugin.TextViewer\QuickLook.Plugin.TextViewer.csproj" />
         <ProjectReference Include="..\QuickLook.Plugin\QuickLook.Plugin.XMindViewer\QuickLook.Plugin.XMindViewer.csproj" />
         <ProjectReference Include="..\QuickLook.Plugin\QuickLook.Plugin.ArchiveViewer\QuickLook.Plugin.ArchiveViewer.csproj" />
     </ItemGroup>
@@ -80,6 +82,30 @@
         </Compile>
         <Compile Include="..\QuickLook.Plugin\QuickLook.Plugin.MarkdownViewer\MarkdownPreviewResult.cs">
             <Link>MarkdownPreviewResult.cs</Link>
+        </Compile>
+        <Compile Include="..\QuickLook.Plugin\QuickLook.Plugin.ImageViewer\Webview\Svga\SvgaDetector.cs">
+            <Link>SvgaDetector.cs</Link>
+        </Compile>
+        <Compile Include="..\QuickLook.Plugin\QuickLook.Plugin.ImageViewer\Webview\Svga\SvgaV1Reader.cs">
+            <Link>SvgaV1Reader.cs</Link>
+        </Compile>
+        <Compile Include="..\QuickLook.Plugin\QuickLook.Plugin.ImageViewer\AnimatedImage\Providers\CursorAnimationDecoder.cs">
+            <Link>CursorAnimationDecoder.cs</Link>
+        </Compile>
+        <Compile Include="..\QuickLook.Plugin\QuickLook.Plugin.ImageViewer\AnimatedImage\Providers\GifTiming.cs">
+            <Link>GifTiming.cs</Link>
+        </Compile>
+        <Compile Include="..\QuickLook.Plugin\QuickLook.Plugin.ImageViewer\AnimatedImage\Providers\ApngDetector.cs">
+            <Link>ApngDetector.cs</Link>
+        </Compile>
+        <Compile Include="..\QuickLook.Plugin\QuickLook.Plugin.ImageViewer\AnimatedImage\ImageLoadFailurePolicy.cs">
+            <Link>ImageLoadFailurePolicy.cs</Link>
+        </Compile>
+        <Compile Include="..\QuickLook.Plugin\QuickLook.Plugin.ImageViewer\Helpers\StaticImageIntegrity.cs">
+            <Link>StaticImageIntegrity.cs</Link>
+        </Compile>
+        <Compile Include="..\QuickLook.Plugin\QuickLook.Plugin.ImageViewer\AnimatedImage\Providers\WebPFrameTiming.cs">
+            <Link>WebPFrameTiming.cs</Link>
         </Compile>
     </ItemGroup>
 

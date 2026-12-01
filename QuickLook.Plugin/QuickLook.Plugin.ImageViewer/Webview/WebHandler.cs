@@ -88,7 +88,12 @@ internal static class WebHandler
             var sizeSvg = metaWeb.GetSize();
 
             if (!sizeSvg.IsEmpty)
-                context.SetPreferredSizeFit(sizeSvg, 0.8d);
+            {
+                if (ImageZoom.IsLongImage(sizeSvg))
+                    context.SetPreferredLongImageSizeFit(sizeSvg, 0.8d);
+                else
+                    context.SetPreferredSizeFit(sizeSvg, 0.8d);
+            }
             else
                 context.PreferredSize = new Size(800, 600);
 

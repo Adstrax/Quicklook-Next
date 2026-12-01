@@ -138,6 +138,20 @@ public partial class App : Application
             RenderOptions.ProcessRenderMode = RenderMode.SoftwareOnly;
         }
 
+        // Identify video playback to the Windows media flyout. This must run before
+        // the first window is created so the process identity is visible to the shell.
+        if (!IsUWP)
+        {
+            try
+            {
+                AppUserModel.Register("QuickLook-Next", "QuickLook-Next");
+            }
+            catch (Exception e)
+            {
+                ProcessHelper.WriteLog(e.ToString());
+            }
+        }
+
         // Explicitly set to PerMonitor to avoid being overridden by the system
         if (SHCore.SetProcessDpiAwareness(SHCore.PROCESS_DPI_AWARENESS.PROCESS_PER_MONITOR_DPI_AWARE) is uint result)
         {

@@ -36,6 +36,7 @@ public class AnimatedImage : Image, IDisposable
 
     private AnimationProvider _animation;
     private bool _disposing;
+    private bool _loadFailureReported;
     private int _loadVersion;
     private CancellationTokenSource _loadCancellation;
 
@@ -55,6 +56,12 @@ public class AnimatedImage : Image, IDisposable
     public event EventHandler ImageLoaded;
 
     public event EventHandler DoZoomToFit;
+
+    /// <summary>
+    /// The selected decoder could not produce an initial frame. The image panel turns this into
+    /// a visible failure card instead of leaving its content area blank.
+    /// </summary>
+    public event EventHandler<ImageLoadFailedEventArgs> ImageLoadFailed;
 
     /// <summary>
     /// v6.1.0: the loaded bitmap changed its own pixel size (the detail reload). The panel
@@ -116,8 +123,19 @@ public class AnimatedImage : Image, IDisposable
         if (obj is not AnimatedImage instance)
             return;
 
-        instance._animation = InitAnimationProvider((Uri)ev.NewValue, instance.Meta, instance.ContextObject);
-        ShowThumbnailAndStartAnimation(instance);
+        try
+        {
+            instance._loadFailureReported = false;
+            StaticImageIntegrity.Validate(instance.AnimationUri?.LocalPath);
+            instance._animation = InitAnimationProvider(
+                (Uri)ev.NewValue, instance.Meta, instance.ContextObject);
+            ShowThumbnailAndStartAnimation(instance);
+        }
+        catch (Exception e)
+        {
+            ProcessHelper.WriteLog(e.ToString());
+            instance.ReportLoadFailure(e);
+        }
     }
 
     /// <summary>
@@ -167,7 +185,22 @@ public class AnimatedImage : Image, IDisposable
             if (instance._disposing || version != instance._loadVersion)
                 return;
 
-            if (completed.IsCanceled || completed.IsFaulted)
+            if (completed.IsCanceled)
+                return;
+
+            var hasResult = !completed.IsFaulted && completed.Result != null;
+            if (ImageLoadFailurePolicy.ShouldReportInitialFailure(
+                    instance.Source != null,
+                    instance._animation?.Animator != null,
+                    false,
+                    completed.IsFaulted,
+                    hasResult))
+            {
+                instance.ReportLoadFailure(completed.Exception?.GetBaseException());
+                return;
+            }
+
+            if (completed.IsFaulted)
                 return;
 
             // v5.6.14: a null thumbnail must not wipe a picture that is already on screen. Formats without
@@ -225,8 +258,15 @@ public class AnimatedImage : Image, IDisposable
             if (instance._disposing || version != instance._loadVersion)
                 return;
 
-            if (completed.IsCanceled || completed.IsFaulted)
+            if (completed.IsCanceled)
                 return;
+
+            if (completed.IsFaulted)
+            {
+                if (instance.Source == null)
+                    instance.ReportLoadFailure(completed.Exception?.GetBaseException());
+                return;
+            }
 
             var firstLoad = instance.Source == null;
 
@@ -268,6 +308,7 @@ public class AnimatedImage : Image, IDisposable
             : new Size(previous.Width, previous.Height);
 
         instance.Source = source;
+        instance._loadFailureReported = false;
 
         if (source == null || oldSize.IsEmpty)
             return;
@@ -283,6 +324,25 @@ public class AnimatedImage : Image, IDisposable
         instance.SourceSizeChanged?.Invoke(
             instance, new SourceSizeChangedEventArgs(oldSize, newSize));
     }
+
+    private void ReportLoadFailure(Exception exception = null)
+    {
+        if (_disposing || _loadFailureReported || Source != null)
+            return;
+
+        _loadFailureReported = true;
+        ImageLoadFailed?.Invoke(this, new ImageLoadFailedEventArgs(exception));
+    }
+}
+
+public sealed class ImageLoadFailedEventArgs : EventArgs
+{
+    public ImageLoadFailedEventArgs(Exception exception)
+    {
+        Exception = exception;
+    }
+
+    public Exception Exception { get; }
 }
 
 public sealed class SourceSizeChangedEventArgs : EventArgs

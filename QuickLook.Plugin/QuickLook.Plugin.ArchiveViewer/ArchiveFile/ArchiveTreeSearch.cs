@@ -81,7 +81,7 @@ internal static class ArchiveTreeSearch
     private static bool Matches(ArchiveFileEntry entry, IReadOnlyList<string> terms)
     {
         var name = entry.Name ?? string.Empty;
-        var path = (entry.ArchivePath ?? string.Empty).Replace('/', '\\');
+        var path = ArchivePath.Normalize(entry.ArchivePath);
 
         foreach (var term in terms)
         {

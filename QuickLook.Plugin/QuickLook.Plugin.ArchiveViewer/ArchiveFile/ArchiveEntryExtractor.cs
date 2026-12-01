@@ -100,14 +100,7 @@ public static class ArchiveEntryExtractor
 
     internal static string NormalizeArchivePath(string path)
     {
-        if (string.IsNullOrWhiteSpace(path))
-            return string.Empty;
-
-        return string.Join(
-            "\\",
-            path.Replace('\\', '/')
-                .Split('/', StringSplitOptions.RemoveEmptyEntries)
-                .Where(part => part != "."));
+        return ArchivePath.Normalize(path);
     }
 
     private static bool PathsEqual(string archiveEntryPath, string selectedPath)
@@ -182,7 +175,7 @@ public static class ArchiveEntryExtractor
 
     internal static string GetSafeFileName(string entryPath)
     {
-        var name = Path.GetFileName(entryPath.Replace('/', '\\'));
+        var name = ArchivePath.GetFileName(entryPath);
         if (string.IsNullOrWhiteSpace(name) || name == "." || name == "..")
             name = "archive-entry.bin";
 

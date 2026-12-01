@@ -48,35 +48,56 @@ internal class APngProvider : AnimationProvider
     {
         if (!IsAnimatedPng(path.LocalPath))
         {
-            var useNativeProvider = SettingHelper.Get("UseNativeProvider", true, "QuickLook.Plugin.ImageViewer");
-
-            _fallbackImageProvider = useNativeProvider ?
-                new NativeProvider(path, meta, contextObject) :
-                new ImageMagickProvider(path, meta, contextObject);
-            Animator = _fallbackImageProvider.Animator;
+            UseFallbackProvider(path, meta, contextObject);
             return;
         }
 
-        var decoder = new APNGBitmap(path.LocalPath);
-
-        _baseFrame = decoder.DefaultImage;
-        _frames = new List<FrameInfo>(decoder.Frames.Length);
-        _renderedFrames = new List<BitmapSource>(decoder.Frames.Length);
-        Enumerable.Repeat(0, decoder.Frames.Length).ForEach(_ => _renderedFrames.Add(null));
-
-        Animator = new Int32AnimationUsingKeyFrames { RepeatBehavior = RepeatBehavior.Forever };
-
-        var wallclock = TimeSpan.Zero;
-
-        for (var i = 0; i < decoder.Frames.Length; i++)
+        try
         {
-            var frame = decoder.Frames[i];
+            var decoder = new APNGBitmap(path.LocalPath);
+            if (decoder.Frames.Length == 0)
+            {
+                UseFallbackProvider(path, meta, contextObject);
+                return;
+            }
 
-            _frames.Add(new FrameInfo(decoder.IHDRChunk, frame));
+            _baseFrame = decoder.DefaultImage;
+            _frames = new List<FrameInfo>(decoder.Frames.Length);
+            _renderedFrames = new List<BitmapSource>(decoder.Frames.Length);
+            Enumerable.Repeat(0, decoder.Frames.Length).ForEach(_ => _renderedFrames.Add(null));
 
-            Animator.KeyFrames.Add(new DiscreteInt32KeyFrame(i, KeyTime.FromTimeSpan(wallclock)));
-            wallclock += _frames[i].Delay;
+            Animator = new Int32AnimationUsingKeyFrames { RepeatBehavior = RepeatBehavior.Forever };
+
+            var wallclock = TimeSpan.Zero;
+
+            for (var i = 0; i < decoder.Frames.Length; i++)
+            {
+                var frame = decoder.Frames[i];
+
+                _frames.Add(new FrameInfo(decoder.IHDRChunk, frame));
+
+                Animator.KeyFrames.Add(new DiscreteInt32KeyFrame(i, KeyTime.FromTimeSpan(wallclock)));
+                wallclock += _frames[i].Delay;
+            }
         }
+        catch (Exception e)
+        {
+            ProcessHelper.WriteLog(e.ToString());
+            _frames?.Clear();
+            _renderedFrames?.Clear();
+            UseFallbackProvider(path, meta, contextObject);
+        }
+    }
+
+    private void UseFallbackProvider(Uri path, MetaProvider meta, ContextObject contextObject)
+    {
+        var useNativeProvider = SettingHelper.Get(
+            "UseNativeProvider", true, "QuickLook.Plugin.ImageViewer");
+
+        _fallbackImageProvider = useNativeProvider
+            ? new NativeProvider(path, meta, contextObject)
+            : new ImageMagickProvider(path, meta, contextObject);
+        Animator = _fallbackImageProvider.Animator;
     }
 
     public override Task<BitmapSource> GetThumbnail(Size renderSize)
@@ -208,38 +229,16 @@ internal class APngProvider : AnimationProvider
 
     private static bool IsAnimatedPng(string path)
     {
-        using (var br = new BinaryReader(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)))
+        try
         {
-            if (br.BaseStream.Length < 8 + 4)
-                return false;
-
-            uint nextChunk = 8; // skip header
-
-            while (nextChunk > 0 && nextChunk < br.BaseStream.Length)
-            {
-                br.BaseStream.Position = nextChunk;
-
-                var data_size = ToUInt32BE(br.ReadBytes(4)); // data size in BE
-
-                var window = br.ReadBytes(4); // label
-
-                if (window[0] == 'I' && window[1] == 'D' && window[2] == 'A' && window[3] == 'T')
-                    return false;
-
-                if (window[0] == 'a' && window[1] == 'c' && window[2] == 'T' && window[3] == 'L')
-                    return true;
-
-                // *[Data Size] + Data Size + Label + CRC
-                nextChunk += data_size + 4 + 4 + 4;
-            }
-
-            return false;
+            using var stream = new FileStream(
+                path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            return ApngDetector.IsAnimated(stream);
         }
-
-        static uint ToUInt32BE(byte[] data)
+        catch (Exception e)
         {
-            Array.Reverse(data);
-            return BitConverter.ToUInt32(data, 0);
+            ProcessHelper.WriteLog(e.ToString());
+            return false;
         }
     }
 

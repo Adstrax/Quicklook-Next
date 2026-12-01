@@ -383,17 +383,11 @@ public abstract class OfficePanelBase : UserControl, IDisposable
 
         try
         {
-            Content = new TextBlock
-            {
-                Text = TranslationHelper.Get("WEBVIEW2_INIT_FAILED",
-                    failsafe: "The WebView2 component failed to initialize.\nRestart the app; if that does not help, delete UserData\\WebView2_Data in the program folder and try again.",
-                    domain: System.Reflection.Assembly.GetExecutingAssembly().GetName().Name),
-                TextWrapping = TextWrapping.Wrap,
-                TextAlignment = TextAlignment.Center,
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(24),
-            };
+            Content = OfficeFailureView.CreateMessage(
+                "The document preview could not start.",
+                TranslationHelper.Get("WEBVIEW2_INIT_FAILED",
+                    failsafe: "The WebView2 component failed to initialize. Restart the app; if that does not help, delete UserData\\WebView2_Data in the program folder and try again.",
+                    domain: System.Reflection.Assembly.GetExecutingAssembly().GetName().Name));
         }
         catch
         {
@@ -461,6 +455,13 @@ public abstract class OfficePanelBase : UserControl, IDisposable
     /// </summary>
     private void ApplyContent(OfficePanelContent content)
     {
+        if (content.RenderError is not null)
+        {
+            OfficeImageStore.Cleanup(content.ImageFolder);
+            ReportRenderFailure(content.RenderError, content.Html);
+            return;
+        }
+
         var previousFolder = _imageFolder;
         _imageFolder = content.ImageFolder;
         if (!string.IsNullOrEmpty(previousFolder) && previousFolder != _imageFolder)
@@ -471,7 +472,10 @@ public abstract class OfficePanelBase : UserControl, IDisposable
         NavigatePage(OfficePanelNavigation.Inject(content.Html, Navigation, content.SelectedIndex));
     }
 
-    private void ReportRenderFailure(Exception error, bool initializationFailure = false)
+    private void ReportRenderFailure(
+        Exception error,
+        string failureHtml = null,
+        bool initializationFailure = false)
     {
         if (_disposed || _reportedRenderFailure)
             return;
@@ -493,8 +497,13 @@ public abstract class OfficePanelBase : UserControl, IDisposable
 
         if (initializationFailure)
             ShowInitializationFailure();
+        else if (!string.IsNullOrWhiteSpace(failureHtml))
+            Navigate(failureHtml);
         else
-            Navigate(ErrorHtml(error));
+            Navigate(OfficeErrorPage.Build(
+                "This document cannot be read.",
+                OfficeFailureDetails.Describe(error),
+                _pageHex));
     }
 
     public void Dispose()
@@ -557,13 +566,4 @@ public abstract class OfficePanelBase : UserControl, IDisposable
         }
     }
 
-    private static string ErrorHtml(Exception error)
-    {
-        return
-            """
-            <!DOCTYPE html><html><head><meta charset="utf-8">
-            <style>body{margin:24px;font-family:'Segoe UI',sans-serif;font-size:14px;color:#C42B1C}</style>
-            </head><body><div>This document cannot be read (the file may be corrupt or in an unsupported format).</div></body></html>
-            """ + (error is null ? string.Empty : $"<!-- {error.Message} -->");
-    }
 }

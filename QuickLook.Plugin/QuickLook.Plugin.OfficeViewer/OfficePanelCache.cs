@@ -207,6 +207,11 @@ internal static class OfficePanelCache
         if (!RetainAcrossPreviews)
             return;
 
+        // A failed parse is useful only to the panel that requested it. Caching
+        // it would prevent a repaired fallback or a later retry from running.
+        if (content.RenderError is not null)
+            return;
+
         // Do not cache a file that changed while it was being parsed.
         if (!FileCacheStamp.TryCapture(path, out var current) || current != stamp)
             return;

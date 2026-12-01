@@ -198,12 +198,9 @@ public sealed class Plugin : IViewer, IPreviewQuiesce
                 }
                 else
                 {
-                    context.ViewerContent = new Label()
-                    {
-                        Content = "The Office interface prevents loading in Protected View.",
-                        VerticalAlignment = VerticalAlignment.Center,
-                        HorizontalAlignment = HorizontalAlignment.Center,
-                    };
+                    context.ViewerContent = OfficeFailureView.Create(
+                        path,
+                        "The Office interface prevents loading this file in Protected View.");
                     context.Title = $"[PROTECTED VIEW] {Path.GetFileName(path)}";
                     context.IsBusy = false;
                     return;
@@ -225,12 +222,10 @@ public sealed class Plugin : IViewer, IPreviewQuiesce
         }
         catch (Exception e)
         {
-            context.ViewerContent = new Label()
-            {
-                Content = e.ToString(),
-                VerticalAlignment = VerticalAlignment.Center,
-                HorizontalAlignment = HorizontalAlignment.Center,
-            };
+            if (_panel is PreviewPanel failedPreview)
+                failedPreview.Dispose();
+            _panel = null;
+            ShowPreviewFailure(path, context, e);
         }
 
         context.IsBusy = false;
@@ -238,35 +233,45 @@ public sealed class Plugin : IViewer, IPreviewQuiesce
 
     private void ShowSelfRendered(string path, string extension, ContextObject context)
     {
-        if (extension.Equals(".xlsx", StringComparison.OrdinalIgnoreCase) ||
-            extension.Equals(".xlsm", StringComparison.OrdinalIgnoreCase))
+        try
         {
-            _panel = new SpreadsheetPanel(path);
-        }
-        else if (extension.Equals(".docx", StringComparison.OrdinalIgnoreCase) ||
-            extension.Equals(".docm", StringComparison.OrdinalIgnoreCase))
-        {
-            _panel = new DocumentPanel(path);
-        }
-        else
-        {
-            PresentationPanel presentation = null;
-            presentation = new PresentationPanel(
-                path,
-                _ =>
-                {
-                    if (ReferenceEquals(_panel, presentation))
-                        ShowNativePresentationFallback(path, context);
-                });
-            _panel = presentation;
-        }
+            if (extension.Equals(".xlsx", StringComparison.OrdinalIgnoreCase) ||
+                extension.Equals(".xlsm", StringComparison.OrdinalIgnoreCase))
+            {
+                _panel = new SpreadsheetPanel(path);
+            }
+            else if (extension.Equals(".docx", StringComparison.OrdinalIgnoreCase) ||
+                     extension.Equals(".docm", StringComparison.OrdinalIgnoreCase))
+            {
+                _panel = new DocumentPanel(path);
+            }
+            else
+            {
+                PresentationPanel presentation = null;
+                presentation = new PresentationPanel(
+                    path,
+                    _ =>
+                    {
+                        if (ReferenceEquals(_panel, presentation))
+                            ShowNativePresentationFallback(path, context);
+                    });
+                _panel = presentation;
+            }
 
-        context.ViewerContent = (UIElement)_panel;
-        context.Title = Path.GetFileName(path);
+            context.ViewerContent = (UIElement)_panel;
+            context.Title = Path.GetFileName(path);
 
-        // Parsing runs off the UI thread; the rendered page simply appears
-        // when ready instead of holding a busy spinner over the preview.
-        context.IsBusy = false;
+            // Parsing runs off the UI thread; the rendered page simply appears
+            // when ready instead of holding a busy spinner over the preview.
+            context.IsBusy = false;
+        }
+        catch (Exception e)
+        {
+            if (_panel is IDisposable failedPanel)
+                failedPanel.Dispose();
+            _panel = null;
+            ShowPreviewFailure(path, context, e);
+        }
     }
 
     private void ShowNativePresentationFallback(string path, ContextObject context)
@@ -293,14 +298,23 @@ public sealed class Plugin : IViewer, IPreviewQuiesce
                 failedPreview.Dispose();
 
             _panel = null;
-            context.ViewerContent = new Label()
-            {
-                Content = e.ToString(),
-                VerticalAlignment = VerticalAlignment.Center,
-                HorizontalAlignment = HorizontalAlignment.Center,
-            };
+            ShowPreviewFailure(path, context, e);
         }
 
+        context.IsBusy = false;
+    }
+
+    private static void ShowPreviewFailure(
+        string path,
+        ContextObject context,
+        Exception error)
+    {
+        ProcessHelper.WriteLog(error.ToString());
+
+        context.Title = Path.GetFileName(path);
+        context.ViewerContent = OfficeFailureView.Create(
+            path,
+            OfficeFailureDetails.Describe(error));
         context.IsBusy = false;
     }
 

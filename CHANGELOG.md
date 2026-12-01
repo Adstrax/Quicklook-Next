@@ -7,6 +7,397 @@
 > - **3.x and earlier** get one line per release here (closely related releases share a line); their
 >   detailed notes are kept in [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md).
 
+## QuickLook-Next 7.2.1
+
+### Stable release summary
+
+- **Office preview overhaul:** this release consolidates all changes from `7.2.1-Beta-4` through
+  `7.2.1-Beta-22`, covering Word charts, Excel drawings and charts, PowerPoint shapes, SmartArt
+  fallback and consistent failure pages.
+- **Broader Office chart coverage:** combo charts, secondary axes, scatter, bubble, radar and
+  doughnut charts, trendlines, legend positions, data labels and per-point formatting are now
+  rendered from the document's cached data.
+- **Closer Excel drawing fidelity:** picture crops, rich text, shape fills, dashed outlines and
+  shadows follow the document, while frozen panes and formula display are more reliable.
+- **More stable images and animations:** JPEG, PNG, BMP, TIFF and AVIF files receive integrity
+  checks and explicit error feedback; APNG, GIF, WebP, ANI and SVGA loading and animation
+  lifecycles are more dependable.
+- **Archive preview improvements:** special paths, nested archives, search, list/icon layouts,
+  preview handoff and detached previews are more stable.
+- **Validation:** Release build completed with 0 warnings and 0 errors; all 554 automated tests,
+  the runtime footprint check and installer generation passed.
+
+### Charts, drawing objects and SmartArt fallback
+
+- **More chart types:** bubble and radar charts are rendered from the cached chart data, with
+  bubble magnitude, dual numeric axes, axis titles, legends and gridlines.
+- **Closer Office chart details:** legends now honour top, left, right, overlay and hidden states;
+  pies retain their first-slice angle and per-slice explosion; doughnuts retain their hole size,
+  per-slice explosion and chart background colour.
+- **Visible trendlines:** linear, exponential, logarithmic, power, polynomial and moving-average
+  trends are drawn with their authored colours and forward/backward ranges.
+- **Richer Excel drawing objects:** picture crops no longer stretch the cropped content; text boxes
+  retain per-run bold, italic, underline, size, colour, font, paragraph alignment and line breaks;
+  shapes support fills, dashed outlines and shadows.
+- **Readable SmartArt fallback:** precomputed SmartArt drawings remain the primary path. When that
+  part is unavailable, node text from `diagramData` is shown as responsive cards instead of becoming
+  blank or a placeholder.
+- **Clearer worksheet heading:** the displayed range is separated from the populated row count, for
+  example `rows 1–50 · 8 populated rows`.
+- **Test files expanded:** `formats.xlsx` now covers crops, rich text, shadows, pie angles,
+  explosion, left legends and a scatter trendline; `advanced-charts.xlsx` and
+  `smartart-data-fallback.pptx` are new.
+## QuickLook-Next 7.2.1-Beta-21
+
+### Exact file names on Office failure pages
+
+- **Office failures now identify the file:** Excel, Word and PowerPoint pages show the failing file
+  name in the heading while keeping the full local path private.
+- **Long file names remain readable:** the centered heading can wrap without overflowing the preview.
+- **The formatted workbook test file is valid again:** its worksheet declares the drawing relationship
+  namespace and its package includes content types for drawings, charts and pictures.
+- **Validation:** Release build completed with 0 warnings and 0 errors; all 550 automated tests and the
+  runtime footprint check passed.
+
+## QuickLook-Next 7.2.1-Beta-20
+
+### Richer chart labels and transformed worksheet drawings
+
+- **Chart data labels now preserve the authored content:** value, category, series and percentage
+  labels can be combined with the document's separator instead of showing only a raw value.
+- **Data-label placement is honoured:** inside, centre, outside, base and per-chart-type positions are
+  rendered for column, bar, line, area, pie and scatter charts.
+- **Individual point labels are supported:** a point can use its own number format or custom text, and
+  hidden labels stay hidden.
+- **Chart numbers follow Office formats:** axes and labels now honour thousands separators, fixed
+  decimals, percentages, currency symbols, scientific notation and common date/time formats.
+- **Secondary axes reserve room for their labels:** formatted right-hand scales no longer collide with
+  the chart edge.
+- **Excel drawings keep their transforms:** rotation, horizontal/vertical flips, hidden objects and
+  drawing order are applied to worksheet pictures, text boxes and charts.
+- **Test workbook expanded:** it now covers formatted pie and scatter labels, a formatted secondary
+  axis, and a rotated, mirrored worksheet text box.
+- **Validation:** Release build completed with 0 warnings and 0 errors; all 549 automated tests and the
+  runtime footprint check passed.
+
+## QuickLook-Next 7.2.1-Beta-19
+
+### Anchored worksheet objects and secondary chart axes
+
+- **Excel drawings now follow their worksheet anchors:** pictures, text boxes and charts are positioned
+  from their `twoCellAnchor`, `oneCellAnchor` or `absoluteAnchor` coordinates instead of being collected
+  above the table.
+- **Column widths, row heights and hidden cells are respected:** anchor offsets are converted from EMU
+  to preview pixels using the workbook's own layout, so objects no longer drift when columns or rows
+  differ in size.
+- **Blank rows and columns expand for anchored objects:** the preview adds only enough worksheet space
+  to contain a drawing that is anchored beyond the last populated cell.
+- **Combination charts support a secondary value axis:** plot groups are mapped through their `axId`
+  values, allowing a target or percentage series to use the right-hand scale independently.
+- **Fixed chart scales are honoured:** explicit axis minimum and maximum values in the chart part now
+  override the automatic range.
+- **Test workbook updated:** the stacked chart in `formats.xlsx` now places its target line on a secondary
+  axis with fixed 0–50 bounds.
+- **Validation:** Release build completed with 0 warnings and 0 errors; all 546 automated tests passed.
+
+## QuickLook-Next 7.2.1-Beta-18
+
+### Word charts and advanced Excel chart types
+
+- **Word embedded charts now render:** chart parts referenced from a DOCX drawing are converted by the
+  same Office chart renderer used by PowerPoint and Excel instead of appearing as an empty drawing.
+- **Combination and stacked charts are supported:** bar and column charts can combine clustered,
+  stacked or percentage-stacked groups with line overlays while keeping the authored series order
+  and colours.
+- **Scatter charts use numeric axes:** x/y series render their markers and connecting lines on separate
+  numeric axes instead of being treated as category data.
+- **Axis titles are preserved:** category, value and scatter-axis titles are shown alongside the existing
+  chart title, value labels and legend.
+- **Test files cover the new paths:** `chart.docx` exercises a Word chart, while `formats.xlsx` now also
+  includes a stacked chart with a target line and a scatter chart.
+- **Validation:** Release build completed with 0 warnings and 0 errors; all 545 automated tests passed.
+
+## QuickLook-Next 7.2.1-Beta-17
+
+### Worksheet drawing objects and richer charts
+
+- **Embedded worksheet pictures now appear in the preview:** images stored in an Excel drawing part are
+  extracted through the preview's virtual host instead of being silently omitted.
+- **Worksheet text boxes remain readable:** text stored as a drawing shape is shown in the same object
+  gallery as pictures and charts.
+- **Excel charts are rendered from cached workbook data:** the preview no longer stops at the cell grid
+  when a worksheet contains a chart.
+- **Office now shares one chart renderer:** column, horizontal bar, line, area, pie and doughnut charts use
+  consistent geometry, colours, labels and legends across PowerPoint and Excel.
+- **Per-point colours and chart titles are preserved:** pie slices and other data points keep their authored
+  colours, and common chart titles and value labels remain visible.
+- **The desktop test workbook is expanded:** `formats.xlsx` now includes an embedded picture, a text box and
+  a two-slice pie chart with explicit colours and labels.
+- **Validation:** Release build completed with 0 warnings and 0 errors; all 541 automated tests and the
+  runtime footprint check passed.
+
+## QuickLook-Next 7.2.1-Beta-16
+
+### Excel styles, hidden content and frozen panes
+
+- **Workbook typography and colours are preserved:** font family, size, bold, italic, underline,
+  strike-through, text colour, solid or gradient fills and theme tints now follow the cell styles.
+- **Cell borders and alignment survive preview:** all four border sides, horizontal and vertical
+  alignment, indentation and row-level or column-level defaults are rendered instead of discarded.
+- **Hidden content and worksheet gridlines are respected:** hidden rows no longer appear, and the
+  workbook setting for showing or hiding gridlines is applied.
+- **Frozen panes remain visible while scrolling:** frozen rows and columns become sticky headers
+  and cells, matching the navigation users expect from Excel.
+- **The formatted test workbook is expanded:** it now covers rich fonts and fills, coloured borders,
+  default row and column styles, hidden rows and columns, gridlines and frozen panes.
+- **Validation:** Release build completed with 0 warnings and 0 errors; all 537 automated tests and
+  the runtime footprint check passed.
+
+## QuickLook-Next 7.2.1-Beta-15
+
+### Excel layout and number formatting
+
+- **Worksheet column widths and row heights are preserved:** the preview no longer squeezes every
+  cell into the same automatic width, and hidden columns stay hidden.
+- **Explicit text wrapping now follows the workbook:** wrapped cells keep their text inside the
+  authored column instead of stretching the whole table horizontally.
+- **Common Excel number formats are readable:** percentages, currency, thousands separators,
+  fixed decimals and scientific notation use the workbook's formatting settings.
+- **Numeric cells align like a spreadsheet:** numbers and calculated formula values are right-aligned,
+  while text remains left-aligned unless the workbook asks for another alignment.
+- **The formatted test workbook is expanded:** it now covers column widths, row heights, hidden
+  columns, text wrapping, percentages and a custom yuan currency format.
+- **Validation:** Release build completed with 0 warnings and 0 errors; all 537 automated tests and
+  the runtime footprint check passed.
+
+## QuickLook-Next 7.2.1-Beta-14
+
+### Stable Office errors and richer spreadsheets
+
+- **Office routing is deterministic from the first preview:** damaged Word, Excel and PowerPoint
+  files can no longer be claimed by the plain-text viewer while the Office viewer is still loading.
+  The dedicated Office failure page now appears consistently instead of alternating with raw text.
+- **Every Office failure uses the same opaque, centered surface:** Protected View and WebView2
+  initialization failures now follow the same light failure style as damaged documents.
+- **Failure explanations are concise and actionable:** missing package parts remain identifiable,
+  while permission, malformed-content and general read failures avoid exposing parser internals.
+- **Excel formatting is preserved better:** merged cells keep their visible spans, formulas are shown
+  beside their calculated values, and date, time and boolean values use readable spreadsheet text.
+- **The desktop test set adds a formatted workbook:** it covers merged cells, formulas, dates,
+  booleans, escaped text and multiple failure cases.
+- **Validation:** Release build completed with 0 warnings and 0 errors; all 537 automated tests and
+  the runtime footprint check passed.
+
+## QuickLook-Next 7.2.1-Beta-13
+
+### Complete Office failure recovery
+
+- **Excel failures now use the normal recovery path:** an unreadable workbook is marked as a failed
+  render instead of looking like a successfully rendered error page. It receives the same cleanup,
+  retry and fallback handling as Word and PowerPoint.
+- **Failed workbooks are never cached:** reopening a damaged XLSX retries the file, so repairing or
+  replacing it takes effect immediately.
+- **The final native-preview fallback is theme-independent:** when neither the built-in renderer nor
+  a native Office preview can open a file, the message now uses an opaque white, centered surface.
+- **All three Office formats have boundary coverage:** automated tests now cover missing main parts,
+  damaged packages and truncated DOCX, PPTX and XLSX files.
+- **Excel test set expanded:** the desktop test folder now includes valid, missing-part and truncated
+  XLSX samples alongside the damaged workbook.
+- **Validation:** Release build completed with 0 warnings and 0 errors; all 527 automated tests and
+  the runtime footprint check passed.
+
+## QuickLook-Next 7.2.1-Beta-12
+
+### Consistent Office failure pages
+
+- **Office failures no longer alternate between black and white:** every built-in failure page now
+  uses an explicit, opaque light background. This prevents WebView2's transparent surface from
+  appearing black on some window configurations.
+- **Failure messages are centered:** the heading and explanation are vertically and horizontally
+  centered instead of being pinned to the upper-left corner.
+- **Messages are shorter and safer:** missing Word or PowerPoint package parts show one concise
+  title and one specific reason. Caller-supplied text is HTML-encoded.
+- **Workbook failures use the same design:** damaged or unsupported XLSX files no longer use a
+  separate one-off error layout.
+- **Excel regression sample added:** the desktop Office test set now includes `damaged.xlsx`.
+- **Validation:** Release build completed with 0 warnings and 0 errors; all 516 automated tests and
+  the runtime footprint check passed.
+
+## QuickLook-Next 7.2.1-Beta-11
+
+### Better Office failure recovery
+
+- **PowerPoint fallback now works for damaged decks:** a self-rendered parse failure is
+  reported to the panel instead of being treated as a successful error page. The native
+  PowerPoint preview handler is therefore reached when the built-in renderer cannot read
+  the presentation.
+- **Failed Office renders do not poison the cache:** damaged documents are retried on the
+  next preview rather than reusing the same error page for the rest of the session.
+- **Partial picture output is cleaned up:** a conversion that fails after writing some
+  images hands that temporary folder back to the panel for disposal.
+- **Missing pictures are isolated:** a Word document or PowerPoint slide with a missing
+  embedded image still renders its text and other content.
+- **Oversized embedded pictures are bounded:** source image bytes are limited to 64 MB
+  before decoding, with a streaming check for dishonest package metadata. One pathological
+  image is skipped instead of consuming unbounded memory.
+- **Panel construction failures are contained:** if an Office panel cannot be created at
+  all, the preview shows a clear file-level message and writes the technical details to
+  the diagnostic log instead of exposing a raw exception.
+- **Office test set added:** the desktop test folder now includes valid, missing-resource,
+  damaged and truncated DOCX/PPTX samples.
+- **Validation:** Release build completed with 0 warnings and 0 errors; all 511 automated
+  tests and the runtime footprint check passed.
+
+## QuickLook-Next 7.2.1-Beta-10
+
+### More resilient archive browsing
+
+- **Unusual archive names no longer break the listing:** paths inside ZIP, TAR and
+  other archives are parsed with archive rules instead of Windows file-system rules.
+  Empty segments, `.` segments and characters such as `:`, `?` or `*` in one entry
+  can no longer hide the rest of the archive.
+- **Malformed path collisions are contained:** duplicate paths and archives that
+  declare both a file and a folder at the same path keep the first valid object and
+  continue listing unrelated entries.
+- **Unknown entry sizes are handled safely:** missing or negative size metadata no
+  longer becomes a false oversized-file result. The existing streaming 512 MB limit
+  still protects extraction.
+- **Nested archives keep their identity:** an extracted archive keeps its original
+  supported extension, allowing the normal Archive Viewer to open the next level.
+- **Failure feedback is consistent:** archive discovery errors wrap cleanly in the
+  loading surface, individual extraction failures show their actual reason, and a
+  detached preview that fails after opening reports the failure in the archive panel
+  instead of closing silently or showing a blocking message box.
+- **Archive test set added:** the desktop test folder now includes normal, nested,
+  duplicate-path, unusual-name, deep-tree, damaged, truncated and zero-byte-entry ZIPs.
+- **Validation:** Release build completed with 0 warnings and 0 errors; all 505 automated
+  tests and the runtime footprint check passed.
+
+## QuickLook-Next 7.2.1-Beta-9
+
+### Broader image-container validation
+
+- **JPEG header damage is found before decoding:** metadata segments such as EXIF and ICC
+  profiles are checked against the file boundary. Progressive JPEG files keep their normal
+  path because only the bounded header structure is inspected.
+- **Zero-byte images fail clearly:** an empty image file now reports that it is incomplete
+  instead of waiting for a decoder or load timeout.
+- **Wrong file types are identified:** common image extensions are checked against their
+  signatures, so PNG content named as a JPEG, for example, gets a type-mismatch message.
+- **Classic and Big TIFF receive bounded validation:** the byte order, first IFD offset and
+  declared entry table must fit inside the file. Valid image data is still left to the decoder.
+- **AVIF, HEIC and HEIF containers are checked safely:** ISO-BMFF box lengths and file-type
+  brands are validated with bounded reads. Clearly truncated boxes fail before decoding,
+  while unusual but plausible files are left to the mature decoder.
+- **No additional decode pass:** the inspection reads only signatures, segment headers and
+  bounded metadata regions.
+- **More failure samples:** the desktop test set now includes truncated TIFF and AVIF files,
+  an empty PNG, a PNG using a JPEG extension, and a valid TIFF control.
+- **Validation:** Release build completed with 0 warnings and 0 errors; all 501 automated tests
+  and the runtime footprint check passed.
+
+## QuickLook-Next 7.2.1-Beta-8
+
+### Calmer error surfaces and faster damaged-image feedback
+
+- **Image errors now use one visual layer:** the separate dark error card, border and warning
+  icon have been removed. Failure text is centered directly over the existing Acrylic surface,
+  matching the SVG failure presentation.
+- **Truncated PNG and APNG files are recognized first:** chunk boundaries are checked and a
+  missing `IEND` chunk is reported before the decoder can leave the preview blank.
+- **Truncated JPEG files fail quickly:** a JPEG with no end-of-image marker near the end of the
+  file reports that the image is incomplete instead of waiting for the generic timeout.
+- **Truncated BMP files fail quickly:** a BMP whose header declares more data than the file
+  contains is rejected with the same clear reason.
+- **Healthy images keep the existing decode path:** container inspection reads only small
+  headers or a bounded tail and does not decode the image a second time. Other formats are
+  left to their existing animation or image decoder paths.
+- **More failure samples:** the desktop test set now includes deliberately truncated JPEG,
+  PNG and BMP files.
+- **Validation:** Release build completed with 0 warnings and 0 errors; all 491 automated tests
+  and the runtime footprint check passed.
+
+## QuickLook-Next 7.2.1-Beta-7
+
+### Visible image failures and safer WebP animation
+
+- **Failed image previews no longer look empty:** when a decoder returns no initial
+  frame, the preview shows an error card with the file name, a plain-language reason,
+  a recovery hint, and any useful decoder detail.
+- **Damaged APNG files fail visibly:** a truncated APNG now immediately reports that
+  the image data could not be decoded instead of leaving the preview background blank.
+- **Slow loads remain recoverable:** if decoding takes longer than the existing wait
+  period, the panel reports that loading did not finish; a later successful frame
+  automatically replaces the message with the image.
+- **Normal animated images are unaffected:** formats that produce their first picture
+  through an animation frame are not mistaken for failures.
+- **Animated WebP uses the shared frame scheduler:** animation now follows the same
+  cancellable preview lifecycle as GIF and APNG instead of owning a background playback
+  thread with multiple live GDI bitmaps.
+- **WebP timing and damaged frames are contained:** missing, invalid, and extreme frame
+  delays are bounded, while a failed animation frame leaves the current picture intact
+  and falls back to the static decoder when available.
+- **WebP test files added:** the desktop test set now includes animated, static, and
+  truncated WebP samples.
+- **Unchanged interface outside the error state:** this beta only adds failure feedback
+  to the existing image preview surface.
+- **Validation:** Release build completed with 0 warnings and 0 errors; all
+  482 automated tests and the runtime footprint check passed.
+
+## QuickLook-Next 7.2.1-Beta-6
+
+### Safer APNG detection and static fallback
+
+- **Truncated APNG files no longer interrupt preview creation:** chunk lengths, names and
+  CRCs are checked against the file boundary before they are read or skipped.
+- **Static PNG and damaged APNG files fall back cleanly:** animation decoding failures now
+  switch to the regular static-image provider instead of leaving an empty preview or
+  allowing provider construction to fail.
+- **File access errors are contained:** a PNG that cannot be opened or probed now follows
+  the same static fallback path instead of escaping as an unhandled preview exception.
+- **Expanded test files:** the desktop test set now includes an animated APNG, a deliberately
+  truncated APNG and a static PNG control file.
+- **Unchanged interface:** this beta only changes APNG detection and fallback behaviour.
+- **Validation:** Release build completed with 0 warnings and 0 errors; all
+  475 automated tests and the runtime footprint check passed.
+
+## QuickLook-Next 7.2.1-Beta-5
+
+### More tolerant GIF previews
+
+- **GIFs without timing metadata still animate:** files that omit the optional frame-delay
+  or loop-count extensions now use a safe default frame duration and indefinite playback
+  instead of failing during provider setup.
+- **Invalid timing values are bounded:** zero, truncated and extreme delays are normalized
+  to values the preview thread can schedule safely.
+- **No lingering file handle during animation detection:** the initial animation probe now
+  disposes both its image and stream immediately, so the real decoder can reopen the file
+  with the intended sharing flags.
+- **Graceful static or malformed fallback:** single-frame GIFs and files Windows cannot
+  animate fall back to the static image provider instead of leaving an empty preview.
+- **Unchanged interface:** this beta only changes GIF parsing and fallback behaviour.
+- **Validation:** Release build completed with 0 warnings and 0 errors; all
+  471 automated tests and the runtime footprint check passed.
+
+## QuickLook-Next 7.2.1-Beta-4
+
+### Stable Windows lifecycle and native animated-cursor previews
+
+- **Safer shutdown and sign-out:** monitor geometry no longer initializes WinForms
+  `Screen`, whose hidden system-event window could fail while Windows was shutting
+  down. Display changes now use the viewer's window messages and direct User32
+  monitor queries.
+- **Animated cursors preview correctly:** `.ani` files are read as native RIFF/ACON
+  containers, including their icon frames and frame timing, instead of being sent
+  to an image decoder that does not support ANI. Static `.cur` files retain a Shell
+  icon fallback.
+- **Damaged cursor files fail quietly:** truncated containers and unreadable frames
+  are rejected without replacing a valid preview or flooding the diagnostic log
+  with decoder errors.
+- **Unchanged interface:** this beta only changes lifecycle and cursor handling.
+- **Validation:** Release build completed with 0 warnings and 0 errors; all
+  467 automated tests and the runtime footprint check passed.
+
 ## QuickLook-Next 7.2.0
 
 ### More reliable preview positioning and faster visual feedback

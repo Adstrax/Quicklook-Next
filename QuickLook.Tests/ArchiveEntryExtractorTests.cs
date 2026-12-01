@@ -75,6 +75,63 @@ internal class ArchiveEntryExtractorTests : ITestFixture
         }
     }
 
+    public void ExtractsNamesContainingCharactersWindowsRejects()
+    {
+        var archivePath = CreateZip(
+            "unsafe-names.zip",
+            ("folder/bad:name?.txt", "safe preview"));
+
+        var extracted = ArchiveEntryExtractor.Extract(
+            archivePath,
+            @"folder\bad:name?.txt");
+
+        try
+        {
+            Assert.Equal("bad_name_.txt", Path.GetFileName(extracted.FilePath),
+                "temporary files use a Windows-safe name");
+            Assert.Equal("safe preview", File.ReadAllText(extracted.FilePath),
+                "the unusual archive path still selects the right entry");
+        }
+        finally
+        {
+            ArchiveEntryExtractor.TryDeleteDirectory(extracted.TemporaryDirectory);
+        }
+    }
+
+    public void ExtractsNestedArchiveForAnotherViewerPass()
+    {
+        var innerPath = CreateZip("inner.zip", ("inner.txt", "nested preview"));
+        var innerBytes = File.ReadAllBytes(innerPath);
+        var outerPath = Path.Combine(_testDirectory, "outer.zip");
+
+        using (var stream = new FileStream(
+                   outerPath,
+                   FileMode.CreateNew,
+                   FileAccess.ReadWrite,
+                   FileShare.None))
+        using (var archive = new ZipArchive(stream, ZipArchiveMode.Create))
+        {
+            var entry = archive.CreateEntry("packages/inner.zip");
+            using var output = entry.Open();
+            output.Write(innerBytes);
+        }
+
+        var extracted = ArchiveEntryExtractor.Extract(outerPath, "packages/inner.zip");
+
+        try
+        {
+            Assert.Equal(".zip", Path.GetExtension(extracted.FilePath),
+                "the nested archive keeps the extension used by plugin matching");
+            using var nested = ZipFile.OpenRead(extracted.FilePath);
+            using var reader = new StreamReader(nested.GetEntry("inner.txt")!.Open());
+            Assert.Equal("nested preview", reader.ReadToEnd(), "the nested archive remains readable");
+        }
+        finally
+        {
+            ArchiveEntryExtractor.TryDeleteDirectory(extracted.TemporaryDirectory);
+        }
+    }
+
     public void ReportsMissingEntry()
     {
         var archivePath = CreateZip("missing.zip", ("present.txt", "present"));

@@ -82,6 +82,35 @@ internal class DocxToHtmlTests : SettingsFixture
         }
     }
 
+    public void EmbeddedChartIsRenderedWithTheSharedChartRenderer()
+    {
+        var path = Path.Combine(Root, "chart.docx");
+        WriteChartDocument(path);
+        var imageFolder = OfficeImageStore.CreateFolder();
+
+        try
+        {
+            var content = DocxToHtml.Convert(path, imageFolder, "test.local");
+
+            Assert.True(
+                content.Html.Contains("class=\"word-chart\"", StringComparison.Ordinal),
+                "the chart is contained by the Word chart block");
+            Assert.True(
+                content.Html.Contains("data-chart-kind=\"column\"", StringComparison.Ordinal),
+                "the Word chart part is rendered through the shared renderer");
+            Assert.True(
+                content.Html.Contains(">Quarterly result<", StringComparison.Ordinal),
+                "the chart title is retained");
+            Assert.False(
+                content.Html.Contains("This Word document cannot be read", StringComparison.Ordinal),
+                "a valid chart does not turn the document into an error page");
+        }
+        finally
+        {
+            OfficeImageStore.Cleanup(imageFolder);
+        }
+    }
+
     private static void AssertPictureIsRendered(string path)
     {
         var imageFolder = OfficeImageStore.CreateFolder();
@@ -185,6 +214,86 @@ internal class DocxToHtmlTests : SettingsFixture
                 <w:sectPr><w:pgSz w:w="12240" w:h="15840"/></w:sectPr>
               </w:body>
             </w:document>
+            """);
+    }
+
+    private static void WriteChartDocument(string path)
+    {
+        using var file = File.Create(path);
+        using var archive = new ZipArchive(file, ZipArchiveMode.Create);
+
+        Add(
+            archive,
+            "word/document.xml",
+            """
+            <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+            <w:document
+                xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+                xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+                xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+                xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+                xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">
+              <w:body>
+                <w:p><w:r><w:t>Chart preview</w:t></w:r></w:p>
+                <w:p>
+                  <w:r>
+                    <w:drawing>
+                      <wp:inline>
+                        <wp:extent cx="6096000" cy="3429000"/>
+                        <a:graphic>
+                          <a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart">
+                            <c:chart r:id="rId1"/>
+                          </a:graphicData>
+                        </a:graphic>
+                      </wp:inline>
+                    </w:drawing>
+                  </w:r>
+                </w:p>
+                <w:sectPr><w:pgSz w:w="12240" w:h="15840"/></w:sectPr>
+              </w:body>
+            </w:document>
+            """);
+        Add(
+            archive,
+            "word/_rels/document.xml.rels",
+            """
+            <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+            <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+              <Relationship Id="rId1"
+                  Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart"
+                  Target="charts/chart1.xml"/>
+            </Relationships>
+            """);
+        Add(
+            archive,
+            "word/charts/chart1.xml",
+            """
+            <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+            <c:chartSpace
+                xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"
+                xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+              <c:chart>
+                <c:title><c:tx><c:rich><a:bodyPr/>
+                  <a:p><a:r><a:t>Quarterly result</a:t></a:r></a:p>
+                </c:rich></c:tx></c:title>
+                <c:plotArea><c:barChart>
+                  <c:barDir val="col"/><c:grouping val="clustered"/>
+                  <c:ser>
+                    <c:tx><c:strRef><c:strCache>
+                      <c:pt idx="0"><c:v>Revenue</c:v></c:pt>
+                    </c:strCache></c:strRef></c:tx>
+                    <c:cat><c:strLit>
+                      <c:pt idx="0"><c:v>Q1</c:v></c:pt>
+                      <c:pt idx="1"><c:v>Q2</c:v></c:pt>
+                    </c:strLit></c:cat>
+                    <c:val><c:numLit>
+                      <c:pt idx="0"><c:v>10</c:v></c:pt>
+                      <c:pt idx="1"><c:v>14</c:v></c:pt>
+                    </c:numLit></c:val>
+                  </c:ser>
+                </c:barChart></c:plotArea>
+              </c:chart>
+            </c:chartSpace>
             """);
     }
 

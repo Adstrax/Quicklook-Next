@@ -51,6 +51,7 @@ internal sealed class DetachedPreviewSession : IDetachedPreviewSession
     }
 
     public event EventHandler Closed;
+    public event EventHandler<DetachedPreviewFailedEventArgs> Failed;
 
     internal bool IsVisible =>
         !_closed && !_disposed && _viewer.IsVisible;
@@ -197,7 +198,7 @@ internal sealed class DetachedPreviewSession : IDetachedPreviewSession
 
         ProcessHelper.WriteLog(
             $"Detached preview failed permanently for \"{failedPath}\".");
-        Close();
+        FailAndClose(failedPath, error.SourceException);
     }
 
     private void CloseAfterFailure(
@@ -211,6 +212,15 @@ internal sealed class DetachedPreviewSession : IDetachedPreviewSession
         ProcessHelper.WriteLog(error.SourceException.ToString());
         ProcessHelper.WriteLog(
             $"Detached preview fallback failed for \"{failedPath}\".");
+        FailAndClose(failedPath, error.SourceException);
+    }
+
+    private void FailAndClose(string path, Exception error)
+    {
+        if (_disposed || _closed)
+            return;
+
+        Failed?.Invoke(this, new DetachedPreviewFailedEventArgs(path, error));
         Close();
     }
 

@@ -21,7 +21,6 @@ using System;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Windows;
-using System.Windows.Forms;
 using System.Windows.Interop;
 using System.Windows.Media;
 
@@ -74,13 +73,73 @@ public static class WindowHelper
 
     public static Rect GetDesktopRectFromWindowInPixel(nint hwnd)
     {
-        var screen = Screen.FromHandle(hwnd).WorkingArea;
-
-        var area = new Rect(new Point(screen.X, screen.Y),
-            new Size(screen.Width, screen.Height));
-
-        return area;
+        return GetMonitorRectFromWindowInPixel(hwnd, workingArea: true);
     }
+
+    public static Rect GetMonitorBoundsFromWindowInPixel(nint hwnd)
+    {
+        return GetMonitorRectFromWindowInPixel(hwnd, workingArea: false);
+    }
+
+    public static string GetMonitorDeviceNameFromWindow(nint hwnd)
+    {
+        var monitor = User32.MonitorFromWindow(hwnd, User32.MonitorDefaults.TONEAREST);
+        var info = new User32.MONITORINFOEX
+        {
+            cbSize = (uint)Marshal.SizeOf<User32.MONITORINFOEX>()
+        };
+
+        return monitor != IntPtr.Zero && User32.GetMonitorInfo(monitor, ref info)
+            ? info.szDevice
+            : null;
+    }
+
+    private static Rect GetMonitorRectFromWindowInPixel(nint hwnd, bool workingArea)
+    {
+        // WinForms Screen permanently hooks SystemEvents on first use and never
+        // unsubscribes. That hidden event window can crash during Windows
+        // shutdown, so monitor geometry is queried directly through User32.
+        var monitor = User32.MonitorFromWindow(hwnd, User32.MonitorDefaults.TONEAREST);
+        var info = new User32.MONITORINFOEX
+        {
+            cbSize = (uint)Marshal.SizeOf<User32.MONITORINFOEX>()
+        };
+
+        if (monitor != IntPtr.Zero && User32.GetMonitorInfo(monitor, ref info))
+            return ToRect(workingArea ? info.rcWork : info.rcMonitor);
+
+        if (workingArea)
+        {
+            var work = new User32.RECT();
+            if (SystemParametersInfo(SPI_GETWORKAREA, 0, ref work, 0))
+                return ToRect(work);
+        }
+
+        return new Rect(0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+    }
+
+    private static Rect ToRect(User32.RECT rect)
+    {
+        return new Rect(
+            rect.Left,
+            rect.Top,
+            Math.Max(0, rect.Right - rect.Left),
+            Math.Max(0, rect.Bottom - rect.Top));
+    }
+
+    private const uint SPI_GETWORKAREA = 0x0030;
+    private const int SM_CXSCREEN = 0;
+    private const int SM_CYSCREEN = 1;
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool SystemParametersInfo(
+        uint action,
+        uint param,
+        ref User32.RECT value,
+        uint winIni);
+
+    [DllImport("user32.dll")]
+    private static extern int GetSystemMetrics(int index);
 
     public static void BringToFront(this Window window, bool keep)
     {

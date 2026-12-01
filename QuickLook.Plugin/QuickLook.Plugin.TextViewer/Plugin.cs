@@ -55,6 +55,19 @@ public partial class Plugin : IViewer, IMoreMenu
         ".adoc", ".asciidoc", ".asc", ".ad", ".ipynb", ".mermaid", ".rst", ".restructuredtext",
     };
 
+    // These formats have a dedicated viewer even when the file is damaged.
+    // Content sniffing must not turn a broken Office package into a text file:
+    // that used to make the first preview show raw bytes in the text editor
+    // while a later preview, after OfficeViewer had loaded, showed Office's
+    // own error page.
+    private static readonly HashSet<string> OfficeViewerExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".doc", ".docx", ".docm", ".odt",
+        ".xls", ".xlsx", ".xlsm", ".xlsb", ".ods",
+        ".ppt", ".pptx", ".pptm", ".odp",
+        ".vsd", ".vsdx",
+    };
+
     private TextViewerPanel _tvp;
     private string _currentPath;
 
@@ -77,6 +90,12 @@ public partial class Plugin : IViewer, IMoreMenu
 
         // v3.29.0: hand the Markdown family to MarkdownViewer (lazy).
         if (MarkdownViewerExtensions.Contains(Path.GetExtension(path)))
+            return false;
+
+        // Office files stay with OfficeViewer even when their container is
+        // damaged. This keeps routing deterministic before the lazy plugin has
+        // finished loading and preserves the dedicated failure surface.
+        if (OfficeViewerExtensions.Contains(Path.GetExtension(path)))
             return false;
 
         if (WellKnownExtensions.Contains(Path.GetExtension(path)))

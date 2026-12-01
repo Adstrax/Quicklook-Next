@@ -130,6 +130,8 @@ public partial class ImagePanel : UserControl, INotifyPropertyChanged, IDisposab
         viewPanelImage.SourceSizeChanged += OnSourceSizeChanged;
         viewPanelImage.ImageLoaded += (sender, e) =>
         {
+            HideImageLoadError();
+
             if (viewPanelImage.Source is BitmapSource bitmap &&
                 (long)bitmap.PixelWidth * bitmap.PixelHeight > LargeImageDecodeGate.ThresholdPixels)
             {
@@ -152,6 +154,7 @@ public partial class ImagePanel : UserControl, INotifyPropertyChanged, IDisposab
                     DoZoomToFit();
             }), DispatcherPriority.Render);
         };
+        viewPanelImage.ImageLoadFailed += (_, e) => ShowImageLoadError(e.Exception);
 
         // v1.2.14: if the first frame never arrives (slow or failed decode),
         // swap the content in after a timeout so the window is not stuck on the
@@ -159,6 +162,9 @@ public partial class ImagePanel : UserControl, INotifyPropertyChanged, IDisposab
         _readyTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
         _readyTimer.Tick += (_, _) =>
         {
+            if (viewPanelImage?.Source == null)
+                ShowImageLoadError(null, timedOut: true);
+
             if (FireContentReady() && ContextObject != null)
                 ContextObject.IsBusy = false;
         };
@@ -607,6 +613,107 @@ public partial class ImagePanel : UserControl, INotifyPropertyChanged, IDisposab
         ContentReady?.Invoke();
         return true;
     }
+
+    private void ShowImageLoadError(Exception exception, bool timedOut = false)
+    {
+        if (_quiesced || errorPanel == null)
+            return;
+
+        var path = _imageSource?.LocalPath;
+        var fileName = string.IsNullOrWhiteSpace(path)
+            ? Path.GetFileName(ContextObject?.Title)
+            : Path.GetFileName(path);
+
+        errorTitle.Text = GetImageString(
+            "Image_PreviewFailedTitle", "Image preview failed");
+        errorFileName.Text = string.IsNullOrWhiteSpace(fileName) ? "?" : fileName;
+        errorReason.Text = timedOut
+            ? GetImageString(
+                "Image_PreviewFailedTimeout",
+                "The image did not finish loading. It may be damaged or unusually large.")
+            : GetImageFailureReason(exception);
+        errorHint.Text = GetImageString(
+            "Image_PreviewFailedHint",
+            "Check that the file is complete, or open it in another application. Diagnostic details are available in the log.");
+
+        var detail = exception?.GetBaseException().Message?.Trim();
+        if (string.IsNullOrWhiteSpace(detail))
+        {
+            errorDetail.Text = string.Empty;
+            errorDetail.Visibility = Visibility.Collapsed;
+        }
+        else
+        {
+            errorDetail.Text = string.Format(
+                GetImageString("Image_PreviewFailedDetails", "Details: {0}"),
+                detail.Length > 300 ? detail[..300] + "..." : detail);
+            errorDetail.Visibility = Visibility.Visible;
+        }
+
+        viewPanel.Visibility = Visibility.Collapsed;
+        imageActions.Visibility = Visibility.Collapsed;
+        textMeta.Visibility = Visibility.Collapsed;
+        zoomLevelInfo.Visibility = Visibility.Collapsed;
+        errorPanel.Visibility = Visibility.Visible;
+
+        FireContentReady();
+        if (ContextObject != null)
+            ContextObject.IsBusy = false;
+    }
+
+    private void HideImageLoadError()
+    {
+        if (errorPanel == null || errorPanel.Visibility != Visibility.Visible)
+            return;
+
+        errorPanel.Visibility = Visibility.Collapsed;
+        viewPanel.Visibility = Visibility.Visible;
+        imageActions.Visibility = Visibility.Collapsed;
+        textMeta.Visibility = Visibility.Collapsed;
+        zoomLevelInfo.Visibility = Visibility.Visible;
+    }
+
+    private static string GetImageFailureReason(Exception exception)
+    {
+        exception = exception?.GetBaseException();
+
+        return exception switch
+        {
+            UnauthorizedAccessException => GetImageString(
+                "Image_PreviewFailedAccess",
+                "The file could not be read because access was denied."),
+            FileNotFoundException or DirectoryNotFoundException => GetImageString(
+                "Image_PreviewFailedMissing",
+                "The file could not be found. It may have been moved or deleted."),
+            IOException => GetImageString(
+                "Image_PreviewFailedRead",
+                "The file could not be read. It may be in use, incomplete, or stored on an unavailable device."),
+            ImageContainerTruncatedException => GetImageString(
+                "Image_PreviewFailedStructure",
+                "The image file is incomplete. Its container ends before the expected image data."),
+            ImageFileTypeMismatchException => GetImageString(
+                "Image_PreviewFailedMismatch",
+                "The file content does not match its image extension."),
+            ImageContainerMalformedException => GetImageString(
+                "Image_PreviewFailedMalformed",
+                "The image container is invalid or damaged and cannot be read."),
+            InvalidDataException => GetImageString(
+                "Image_PreviewFailedStructure",
+                "The image file is incomplete. Its container ends before the expected image data."),
+            NotSupportedException => GetImageString(
+                "Image_PreviewFailedUnsupported",
+                "The image format is not supported by the available decoders."),
+            _ => GetImageString(
+                "Image_PreviewFailedDecode",
+                "The decoder could not produce a picture. The file may be damaged, incomplete, or in an unsupported format."),
+        };
+    }
+
+    private static string GetImageString(string id, string fallback)
+        => TranslationHelper.Get(
+            id,
+            failsafe: fallback,
+            domain: "QuickLook.Plugin.ImageViewer");
 
     private void ImagePanel_SizeChanged(object sender, SizeChangedEventArgs e)
     {

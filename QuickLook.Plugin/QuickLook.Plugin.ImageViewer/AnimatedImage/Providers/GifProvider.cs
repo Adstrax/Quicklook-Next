@@ -50,44 +50,93 @@ internal class GifProvider : AnimationProvider
     private readonly int _maxLoopCount = 0; // 0 - infinite loop
     private int _loopIndex = 0;
 
-    private TimeSpan _minTickTimeInMillisecond = TimeSpan.FromMilliseconds(20);
+    private readonly TimeSpan _minTickTimeInMillisecond = TimeSpan.FromMilliseconds(20);
+    private readonly object _syncRoot = new();
 
     public GifProvider(Uri path, MetaProvider meta, ContextObject contextObject) : base(path, meta, contextObject)
     {
-        if (!ImageAnimator.CanAnimate(Image.FromFile(path.LocalPath)))
+        if (!CanAnimate(path.LocalPath))
         {
             _nativeProvider = new NativeProvider(path, meta, contextObject);
             return;
         }
 
-        _stream = new FileStream(path.LocalPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-        _bitmap = new Bitmap(_stream);
-
-        var displayScale = ImageHelper.GetDisplayScaleFactor();
-        _bitmap.SetResolution(
-            DisplayDeviceHelper.DefaultDpi * displayScale.Horizontal,
-            DisplayDeviceHelper.DefaultDpi * displayScale.Vertical);
-
-        Animator = new Int32AnimationUsingKeyFrames { RepeatBehavior = RepeatBehavior.Forever };
-
-        _frameCount = _bitmap.GetFrameCount(FrameDimension.Time);
-        _maxLoopCount = BitConverter.ToInt16(_bitmap.GetPropertyItem(LOOP_COUNT_TAG).Value, 0);
-
-        var frameDelayData = _bitmap.GetPropertyItem(FRAME_DELAY_TAG)?.Value;
-        _frameDelays = new int[_frameCount];
-
-        for (int i = 0; i < _frameCount; i++)
+        try
         {
-            _frameDelays[i] = BitConverter.ToInt32(frameDelayData, i * 4) * 10;
+            _stream = new FileStream(
+                path.LocalPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            _bitmap = new Bitmap(_stream);
 
-            // The current architecture only requires 3 frames,
-            // and subsequent frames are triggered by a background thread
-            // Animator.KeyFrames.Add(new LinearInt32KeyFrame(i, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(_frameDelays[i]))));
+            var displayScale = ImageHelper.GetDisplayScaleFactor();
+            _bitmap.SetResolution(
+                DisplayDeviceHelper.DefaultDpi * displayScale.Horizontal,
+                DisplayDeviceHelper.DefaultDpi * displayScale.Vertical);
+
+            _frameCount = _bitmap.GetFrameCount(FrameDimension.Time);
+            if (_frameCount <= 1)
+            {
+                UseNativeFallback(path, meta, contextObject);
+                return;
+            }
+
+            Animator = new Int32AnimationUsingKeyFrames { RepeatBehavior = RepeatBehavior.Forever };
+
+            _maxLoopCount = GifTiming.GetLoopCount(TryGetProperty(_bitmap, LOOP_COUNT_TAG));
+            _frameDelays = GifTiming.GetFrameDelays(
+                TryGetProperty(_bitmap, FRAME_DELAY_TAG), _frameCount);
+        }
+        catch (Exception e)
+        {
+            ProcessHelper.WriteLog(e.ToString());
+            UseNativeFallback(path, meta, contextObject);
+            return;
         }
 
         Animator.KeyFrames.Add(new DiscreteInt32KeyFrame(0, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(0))));
         Animator.KeyFrames.Add(new DiscreteInt32KeyFrame(1, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(10))));
         Animator.KeyFrames.Add(new DiscreteInt32KeyFrame(2, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(20))));
+    }
+
+    private static bool CanAnimate(string path)
+    {
+        try
+        {
+            using var stream = new FileStream(
+                path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var image = Image.FromStream(stream);
+            return ImageAnimator.CanAnimate(image);
+        }
+        catch (Exception e)
+        {
+            ProcessHelper.WriteLog(e.ToString());
+            return false;
+        }
+    }
+
+    private static byte[] TryGetProperty(Image image, int propertyId)
+    {
+        try
+        {
+            return image.GetPropertyItem(propertyId)?.Value;
+        }
+        catch (ArgumentException)
+        {
+            // Not every GIF includes frame-delay or loop metadata.
+            return null;
+        }
+    }
+
+    private void UseNativeFallback(Uri path, MetaProvider meta, ContextObject contextObject)
+    {
+        _bitmap?.Dispose();
+        _bitmap = null;
+
+        _stream?.Dispose();
+        _stream = null;
+
+        _frameDelays = null;
+        Animator = null;
+        _nativeProvider = new NativeProvider(path, meta, contextObject);
     }
 
     public override void Pause()
@@ -104,13 +153,15 @@ internal class GifProvider : AnimationProvider
 
         try
         {
-            lock (_bitmap ?? new object()) // Lock to prevent null reference exception
+            lock (_syncRoot)
             {
                 _bitmap?.Dispose();
                 _bitmap = null;
 
                 _stream?.Dispose();
                 _stream = null;
+
+                _frameDelays = null;
             }
         }
         catch (Exception e)
@@ -119,7 +170,6 @@ internal class GifProvider : AnimationProvider
         }
 
         _frame = null;
-        _frameDelays = null;
     }
 
     public override Task<BitmapSource> GetThumbnail(Size renderSize)
@@ -132,11 +182,14 @@ internal class GifProvider : AnimationProvider
 
         return new Task<BitmapSource>(() =>
         {
-            if (cancellationToken.IsCancellationRequested)
-                return null;
+            lock (_syncRoot)
+            {
+                if (cancellationToken.IsCancellationRequested || _bitmap == null)
+                    return _frame;
 
-            _frame = _bitmap.ToBitmapSource();
-            return _frame;
+                _frame = _bitmap.ToBitmapSource();
+                return _frame;
+            }
         });
     }
 
@@ -188,9 +241,17 @@ internal class GifProvider : AnimationProvider
         return _minTickTimeInMillisecond;
     }
 
-    private TimeSpan GetFrameDelay(int frameIndex)
+    private bool TryGetFrameDelay(int frameIndex, out TimeSpan delay)
     {
-        return TimeSpan.FromMilliseconds(_frameDelays[frameIndex]);
+        var delays = _frameDelays;
+        if (delays == null || frameIndex < 0 || frameIndex >= delays.Length)
+        {
+            delay = default;
+            return false;
+        }
+
+        delay = TimeSpan.FromMilliseconds(delays[frameIndex]);
+        return true;
     }
 
     /// <summary>
@@ -198,17 +259,22 @@ internal class GifProvider : AnimationProvider
     /// </summary>
     private void HandleThreadHeartBeatTicked()
     {
-        var initSleepTime = GetSleepAmountInMilliseconds(GetFrameDelay(_frameIndex));
-        Thread.Sleep(initSleepTime);
+        if (!TryGetFrameDelay(_frameIndex, out var initDelay))
+            return;
+
+        Thread.Sleep(GetSleepAmountInMilliseconds(initDelay));
 
         while (_isPlaying)
         {
             try
             {
-                UpdateFrame(_frameIndex);
+                if (!UpdateFrame(_frameIndex))
+                    return;
 
-                var sleepTime = GetSleepAmountInMilliseconds(GetFrameDelay(_frameIndex));
-                Thread.Sleep(sleepTime);
+                if (!TryGetFrameDelay(_frameIndex, out var frameDelay))
+                    return;
+
+                Thread.Sleep(GetSleepAmountInMilliseconds(frameDelay));
             }
             catch (ArgumentException)
             {
@@ -222,10 +288,18 @@ internal class GifProvider : AnimationProvider
             {
                 // ignore
             }
+            catch (ObjectDisposedException)
+            {
+                // image was disposed while updating frames
+                return;
+            }
             catch (InvalidOperationException)
             {
                 // ignore
             }
+
+            if (!_isPlaying)
+                return;
 
             _frameIndex++;
             if (_frameIndex >= _frameCount)
@@ -242,12 +316,16 @@ internal class GifProvider : AnimationProvider
         }
     }
 
-    private void UpdateFrame(int frameIndex)
+    private bool UpdateFrame(int frameIndex)
     {
-        lock (_bitmap)
+        lock (_syncRoot)
         {
+            if (_bitmap == null)
+                return false;
+
             _bitmap.SetActiveTimeFrame(frameIndex);
             _frame = _bitmap.ToBitmapSource();
+            return true;
         }
     }
 }

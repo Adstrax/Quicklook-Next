@@ -53,6 +53,7 @@ public partial class ArchiveInfoPanel : UserControl, IDisposable, INotifyPropert
     private int _previewVersion;
     private CancellationTokenSource _previewCancellation;
     private IDetachedPreviewSession _detachedPreview;
+    private string _detachedPreviewTitle;
     private string _temporaryDirectory;
     private readonly DispatcherTimer _selectionPreviewTimer;
     private IEmbeddedPreviewSession _embeddedPreview;
@@ -84,7 +85,7 @@ public partial class ArchiveInfoPanel : UserControl, IDisposable, INotifyPropert
         fileListView.PreviewRequested += FileListView_PreviewRequested;
         fileListView.SelectionPreviewRequested += FileListView_SelectionPreviewRequested;
         _selectionPreviewTimer.Tick += SelectionPreviewTimer_Tick;
-        lblLoading.Content = Translate("ArchivePreview_LoadingArchive", "Loading archive ...");
+        lblLoading.Text = Translate("ArchivePreview_LoadingArchive", "Loading archive ...");
 
         BeginLoadArchive(path);
     }
@@ -118,6 +119,7 @@ public partial class ArchiveInfoPanel : UserControl, IDisposable, INotifyPropert
         if (_detachedPreview != null)
         {
             _detachedPreview.Closed -= DetachedPreview_Closed;
+            _detachedPreview.Failed -= DetachedPreview_Failed;
             _detachedPreview.Dispose();
             _detachedPreview = null;
         }
@@ -238,14 +240,15 @@ public partial class ArchiveInfoPanel : UserControl, IDisposable, INotifyPropert
         }
         catch (Exception ex)
         {
-            ProcessHelper.WriteLog(ex.ToString());
+            var failure = ArchivePreviewFailureClassifier.Classify(ex);
+            if (failure is not (ArchivePreviewFailure.Encrypted or ArchivePreviewFailure.TooLarge))
+                ProcessHelper.WriteLog(ex.ToString());
+
             if (version == _embeddedPreviewVersion && !_disposed)
             {
                 fileListView.ShowPreviewStatus(
                     entry.Name,
-                    Translate(
-                        "ArchivePreview_Failed",
-                        "Preview failed. See the diagnostic log for more details."),
+                    GetFailureMessage(failure),
                     showProgress: false);
             }
         }
@@ -323,9 +326,7 @@ public partial class ArchiveInfoPanel : UserControl, IDisposable, INotifyPropert
         {
             fileListView.ShowPreviewStatus(
                 _embeddedPreviewTitle,
-                Translate(
-                    "ArchivePreview_Failed",
-                    "Preview failed. See the diagnostic log for more details."),
+                GetFailureMessage(ArchivePreviewFailure.Other),
                 showProgress: false);
             return;
         }
@@ -426,6 +427,7 @@ public partial class ArchiveInfoPanel : UserControl, IDisposable, INotifyPropert
 
             try
             {
+                _detachedPreviewTitle = entry.Name;
                 await preview.ShowAsync(extracted.FilePath);
                 ArchiveEntryExtractor.DeleteDirectoryWhenUnused(
                     previousTemporaryDirectory);
@@ -503,7 +505,10 @@ public partial class ArchiveInfoPanel : UserControl, IDisposable, INotifyPropert
 
         _detachedPreview = PluginHelper.CreateDetachedPreview(owner, this);
         if (_detachedPreview != null)
+        {
             _detachedPreview.Closed += DetachedPreview_Closed;
+            _detachedPreview.Failed += DetachedPreview_Failed;
+        }
 
         return _detachedPreview;
     }
@@ -514,29 +519,31 @@ public partial class ArchiveInfoPanel : UserControl, IDisposable, INotifyPropert
             return;
 
         _detachedPreview.Closed -= DetachedPreview_Closed;
+        _detachedPreview.Failed -= DetachedPreview_Failed;
         _detachedPreview = null;
+        _detachedPreviewTitle = null;
         DeleteCurrentTemporaryDirectory();
+    }
+
+    private void DetachedPreview_Failed(
+        object sender,
+        DetachedPreviewFailedEventArgs e)
+    {
+        if (_disposed || !ReferenceEquals(sender, _detachedPreview))
+            return;
+
+        var failure = ArchivePreviewFailureClassifier.Classify(e.Error);
+        ShowPreviewMessage(
+            _detachedPreviewTitle ?? Path.GetFileName(e.Path),
+            GetFailureMessage(failure));
     }
 
     private void ShowPreviewMessage(string title, string message)
     {
-        var owner = Window.GetWindow(this);
-        if (owner == null)
-        {
-            MessageBox.Show(
-                message,
-                title,
-                MessageBoxButton.OK,
-                MessageBoxImage.Warning);
-            return;
-        }
-
-        MessageBox.Show(
-            owner,
-            message,
+        fileListView.ShowPreviewStatus(
             title,
-            MessageBoxButton.OK,
-            MessageBoxImage.Warning);
+            message,
+            showProgress: false);
     }
 
     private string Translate(string id, string fallback)
@@ -697,29 +704,48 @@ public partial class ArchiveInfoPanel : UserControl, IDisposable, INotifyPropert
 
     private void ProcessByLevel(IEntry entry)
     {
-        var pf = GetPathFragments(ArchiveEntryExtractor.NormalizeArchivePath(entry.Key));
-        if (pf.Length == 0)
+        var normalizedPath = ArchivePath.Normalize(entry.Key);
+        var pathParts = ArchivePath.GetAncestorPaths(normalizedPath).ToArray();
+        if (pathParts.Length == 0)
             return;
 
         // process folders. When entry is a directory, all fragments are folders.
-        pf.Take(entry.IsDirectory ? pf.Length : pf.Length - 1)
-            .ForEach(f =>
+        var folderCount = entry.IsDirectory ? pathParts.Length : pathParts.Length - 1;
+        for (var i = 0; i < folderCount; i++)
+        {
+            var folderPath = pathParts[i];
+            if (_fileEntries.TryGetValue(folderPath, out var existing))
             {
-                // skip if current dir is already added
-                if (_fileEntries.ContainsKey(f))
+                // A malformed archive can declare a file and a folder at the
+                // same path. Keep the first object and ignore descendants that
+                // cannot be attached to it without changing it into a folder.
+                if (!existing.IsFolder)
                     return;
 
-                _fileEntries.TryGetValue(GetDirectoryName(f), out var parent);
+                continue;
+            }
 
-                var afe = new ArchiveFileEntry(Path.GetFileName(f), true, parent, f);
+            var parentPath = ArchivePath.GetDirectoryName(folderPath);
+            if (!string.IsNullOrEmpty(parentPath) &&
+                (!_fileEntries.TryGetValue(parentPath, out var parent) || !parent.IsFolder))
+            {
+                return;
+            }
 
-                _fileEntries.TryAdd(f, afe);
-            });
+            _fileEntries.TryGetValue(parentPath, out var folderParent);
+            var folderName = ArchivePath.GetFileName(folderPath);
+            if (folderName.Length == 0)
+                return;
 
-        // add the last path fragments, which is a file
+            _fileEntries.TryAdd(
+                folderPath,
+                new ArchiveFileEntry(folderName, true, folderParent, folderPath));
+        }
+
+        // Add the last path fragment, which is a file.
         if (!entry.IsDirectory)
         {
-            var file = pf[^1];
+            var file = pathParts[^1];
 
             // ZIP and TAR archives can legally contain duplicate paths. The tree
             // has one node per path, so keep the first item and continue listing
@@ -727,32 +753,25 @@ public partial class ArchiveInfoPanel : UserControl, IDisposable, INotifyPropert
             if (_fileEntries.ContainsKey(file))
                 return;
 
-            _fileEntries.TryGetValue(GetDirectoryName(file), out var parent);
+            var parentPath = ArchivePath.GetDirectoryName(file);
+            if (!string.IsNullOrEmpty(parentPath) &&
+                (!_fileEntries.TryGetValue(parentPath, out var parent) || !parent.IsFolder))
+            {
+                return;
+            }
 
-            _fileEntries.Add(file, new ArchiveFileEntry(Path.GetFileName(file), false, parent, file)
+            _fileEntries.TryGetValue(parentPath, out var fileParent);
+            var fileName = ArchivePath.GetFileName(file);
+            if (fileName.Length == 0)
+                return;
+
+            _fileEntries.Add(file, new ArchiveFileEntry(fileName, false, fileParent, file)
             {
                 Encrypted = entry.IsEncrypted,
-                Size = (ulong)entry.Size,
+                Size = entry.Size > 0 ? (ulong)entry.Size : 0,
                 ModifiedDate = entry.LastModifiedTime ?? new DateTime()
             });
         }
-    }
-
-    private string GetDirectoryName(string path)
-    {
-        var d = Path.GetDirectoryName(path);
-
-        return d ?? string.Empty;
-    }
-
-    private string[] GetPathFragments(string path)
-    {
-        if (string.IsNullOrEmpty(path))
-            return [];
-
-        var frags = path.Split('\\', '/').Where(f => !string.IsNullOrEmpty(f)).ToArray();
-
-        return [.. frags.Select((s, i) => frags.Take(i + 1).Aggregate((a, b) => a + "\\" + b))];
     }
 
     private void ShowArchiveLoadFailure(Exception exception)
@@ -761,7 +780,7 @@ public partial class ArchiveInfoPanel : UserControl, IDisposable, INotifyPropert
             return;
 
         loadingProgress.Visibility = Visibility.Collapsed;
-        lblLoading.Content = GetFailureMessage(ArchivePreviewFailureClassifier.Classify(exception));
+        lblLoading.Text = GetFailureMessage(ArchivePreviewFailureClassifier.Classify(exception));
     }
 
     private string GetFailureMessage(ArchivePreviewFailure failure)

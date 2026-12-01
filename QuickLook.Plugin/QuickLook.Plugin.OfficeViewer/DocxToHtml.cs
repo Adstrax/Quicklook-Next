@@ -52,6 +52,7 @@ internal static class DocxToHtml
     private static readonly XNamespace W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
     private static readonly XNamespace R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
     private static readonly XNamespace A = "http://schemas.openxmlformats.org/drawingml/2006/main";
+    private static readonly XNamespace C = "http://schemas.openxmlformats.org/drawingml/2006/chart";
     private static readonly XNamespace Wp =
         "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing";
 
@@ -65,7 +66,13 @@ internal static class DocxToHtml
             var numbering = ReadXml(archive, "word/numbering.xml");
             var rels = ReadRels(archive, "word/_rels/document.xml.rels");
             if (document is null)
-                return Failure("Not a valid Word document (word/document.xml is missing).");
+            {
+                return Failure(
+                    path,
+                    "Not a valid Word document.",
+                    new InvalidDataException("word/document.xml is missing."),
+                    imageFolder);
+            }
 
             var styleNames = BuildStyleMap(styles);
             var numberingFormats = BuildNumberingFormats(numbering);
@@ -209,12 +216,28 @@ internal static class DocxToHtml
         catch (Exception e)
         {
             Debug.WriteLine(e);
-            return Failure("This Word document cannot be read: " + WebUtility.HtmlEncode(e.Message));
+            return Failure(
+                path,
+                "This Word document cannot be read.",
+                e,
+                imageFolder);
         }
     }
 
-    private static OfficePanelContent Failure(string html) =>
-        new() { Html = ErrorHtml(html) };
+    private static OfficePanelContent Failure(
+        string path,
+        string title,
+        Exception error,
+        string imageFolder) =>
+        new()
+        {
+            Html = OfficeErrorPage.BuildForFile(
+                path,
+                title,
+                OfficeFailureDetails.Describe(error)),
+            ImageFolder = imageFolder,
+            RenderError = error,
+        };
 
     private static XDocument ReadXml(ZipArchive archive, string entryName)
     {
@@ -660,6 +683,28 @@ internal static class DocxToHtml
         if (string.IsNullOrEmpty(imageFolder))
             return null;
 
+        var chartId = drawing.Descendants(C + "chart")
+            .FirstOrDefault()?.Attribute(R + "id")?.Value;
+        if (!string.IsNullOrEmpty(chartId) && rels.TryGetValue(chartId, out var chartTarget))
+        {
+            var chartPath = ResolvePackagePath("word/document.xml", chartTarget);
+            var chartEntry = archive.GetEntry(chartPath);
+            if (chartEntry is not null)
+            {
+                using var chartStream = chartEntry.Open();
+                var chartSvg = OfficeChartRenderer.Render(
+                    XDocument.Load(chartStream, LoadOptions.None));
+                if (chartSvg.Length > 0)
+                {
+                    var width = DrawingWidthPixels(drawing);
+                    var style = width > 0
+                        ? $" style=\"max-width:{width.ToString(CultureInfo.InvariantCulture)}px\""
+                        : string.Empty;
+                    return $"<span class=\"word-chart\"{style}>{chartSvg}</span>";
+                }
+            }
+        }
+
         var embed = drawing.Descendants(A + "blip").FirstOrDefault()?.Attribute(R + "embed")?.Value;
         if (embed is null || !rels.TryGetValue(embed, out var target))
             return null;
@@ -672,28 +717,32 @@ internal static class DocxToHtml
         if (entry is null)
             return null;
 
-        byte[] bytes;
-        using (var stream = entry.Open())
-        using (var ms = new MemoryStream())
-        {
-            stream.CopyTo(ms);
-            bytes = ms.ToArray();
-        }
-
-        if (bytes.Length == 0)
+        var bytes = OfficeImageStore.ReadEntryBytes(entry);
+        if (bytes is not { Length: > 0 })
             return null;
 
         // The drawing's extent is in EMU; the page draws it at 96 dpi.
-        var extent = drawing.Descendants(Wp + "extent").FirstOrDefault();
-        var displayWidth = 0d;
-        if (extent is not null && long.TryParse((string)extent.Attribute("cx"), out var cx) && cx > 0)
-            displayWidth = cx / 9525d;
+        var displayWidth = DrawingWidthPixels(drawing);
 
         var name = OfficeImageStore.Save(imageFolder, bytes, displayWidth, $"img{imageCount}");
         if (name is null)
             return null;
 
         return $"<img src=\"https://{imageHost}/{name}\" alt=\"\">";
+    }
+
+    private static double DrawingWidthPixels(XElement drawing)
+    {
+        var extent = drawing.Descendants(Wp + "extent").FirstOrDefault();
+        return extent is not null &&
+               long.TryParse(
+                   (string)extent.Attribute("cx"),
+                   NumberStyles.Integer,
+                   CultureInfo.InvariantCulture,
+                   out var cx) &&
+               cx > 0
+            ? cx / 9525d
+            : 0d;
     }
 
     /// <summary>
@@ -899,6 +948,31 @@ internal static class DocxToHtml
         sb.Append($"td,th{{border:1px solid {border};padding:5px 10px;overflow-wrap:anywhere}}");
         sb.Append($"thead th,table tr:first-child td{{background:{headerBg};font-weight:600}}");
         sb.Append($"img{{max-width:100%;height:auto;border-radius:6px}}");
+        sb.Append(".word-chart{display:block;width:100%;margin:.8em 0}");
+        sb.Append(".word-chart>.chart-svg{display:block;width:100%;height:auto}");
+        sb.Append(".chart-axis-line{stroke:rgba(0,0,0,.42);stroke-width:1.5}");
+        sb.Append(".chart-secondary-axis-line{stroke:rgba(120,80,0,.55);stroke-width:1.5}");
+        sb.Append(".chart-secondary-axis{fill:#8A6500}");
+        sb.Append(".chart-grid{stroke:rgba(0,0,0,.12);stroke-width:1}");
+        sb.Append(".chart-axis{fill:#5F6368;font-size:15px;font-family:'Segoe UI',Arial,sans-serif}");
+        sb.Append(".chart-secondary-axis.chart-axis{fill:#8A6500}");
+        sb.Append(".chart-axis-title{fill:#3F3F3F;font-size:17px;font-weight:600;" +
+            "font-family:'Segoe UI',Arial,sans-serif}");
+        sb.Append(".chart-secondary-title{fill:#8A6500}");
+        sb.Append(".chart-data{fill:#4B4B4B;font-size:14px;font-family:'Segoe UI',Arial,sans-serif}");
+        sb.Append(".chart-data-inverse{fill:#FFFFFF;font-weight:600;" +
+            "paint-order:stroke;stroke:rgba(0,0,0,.28);stroke-width:.7px}");
+        sb.Append(".chart-pie-label{fill:#FFFFFF;font-size:16px;font-weight:600;" +
+            "font-family:'Segoe UI',Arial,sans-serif;paint-order:stroke;stroke:rgba(0,0,0,.25);" +
+            "stroke-width:.8px}");
+        sb.Append(".chart-pie-label-outside{fill:#3F3F3F;stroke:#FFFFFF;stroke-width:2px}");
+        sb.Append(".chart-radar-grid{stroke:rgba(0,0,0,.14);stroke-width:1}");
+        sb.Append(".chart-radar-axis{stroke:rgba(0,0,0,.22);stroke-width:1}");
+        sb.Append(".chart-trendline{opacity:.92}");
+        sb.Append(".chart-title{fill:#242424;font-size:24px;font-weight:600;" +
+            "font-family:'Segoe UI',Arial,sans-serif}");
+        sb.Append(".chart-legend{fill:#444444;font-size:15px;" +
+            "font-family:'Segoe UI',Arial,sans-serif}");
         sb.Append($".error{{color:#C42B1C;padding:24px;font-size:14px}}");
 
         // v5.7.0: the table of contents. Word stores its entries as hyperlinks to the heading bookmarks,
@@ -1073,13 +1147,6 @@ internal static class DocxToHtml
 
     /// <summary>A number the way CSS and JavaScript want it, whatever the machine's decimal separator is.</summary>
     private static string Number(double value) => value.ToString(CultureInfo.InvariantCulture);
-
-    private static string ErrorHtml(string message)
-    {
-        return $"<!DOCTYPE html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;color:#1A1A1A;" +
-            "background:#FFFFFF;font-family:'Segoe UI',sans-serif}}</style></head>" +
-            $"<body><div class=\"error\" style=\"padding:24px\">{message}</div></body></html>";
-    }
 
     private static string HighlightColor(string name) => name switch
     {

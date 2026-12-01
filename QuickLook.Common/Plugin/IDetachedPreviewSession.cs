@@ -28,4 +28,19 @@ public interface IDetachedPreviewSession : IDisposable
     /// Raised on the UI thread after the preview window has closed.
     /// </summary>
     event EventHandler Closed;
+
+    /// <summary>
+    /// Raised on the UI thread when a viewer and its fallback both fail. The
+    /// owner can show an inline explanation after the detached window closes.
+    /// </summary>
+    event EventHandler<DetachedPreviewFailedEventArgs> Failed;
+}
+
+public sealed class DetachedPreviewFailedEventArgs(
+    string path,
+    Exception error) : EventArgs
+{
+    public string Path { get; } = path;
+
+    public Exception Error { get; } = error;
 }

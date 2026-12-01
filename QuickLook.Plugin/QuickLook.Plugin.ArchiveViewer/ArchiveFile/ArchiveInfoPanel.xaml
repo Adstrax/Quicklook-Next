@@ -23,12 +23,15 @@
               ZIndex="9999">
             <StackPanel HorizontalAlignment="Center"
                         VerticalAlignment="Center">
-                <Label x:Name="lblLoading"
-                       HorizontalAlignment="Center"
-                       FontSize="14"
-                       Foreground="{DynamicResource WindowTextForeground}">
-                    Loading archive ...
-                </Label>
+                <TextBlock x:Name="lblLoading"
+                           MaxWidth="540"
+                           HorizontalAlignment="Center"
+                           AutomationProperties.LiveSetting="Polite"
+                           FontSize="14"
+                           Foreground="{DynamicResource WindowTextForeground}"
+                           Text="Loading archive ..."
+                           TextAlignment="Center"
+                           TextWrapping="Wrap" />
                 <ProgressBar x:Name="loadingProgress"
                              Width="150"
                              Height="13"

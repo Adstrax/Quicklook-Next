@@ -127,6 +127,40 @@ internal class OfficePanelCacheTests : SettingsFixture
         }
     }
 
+    public void AFailedRenderIsNotCached()
+    {
+        var path = Path.Combine(Root, "damaged.docx");
+        File.WriteAllBytes(path, [1, 2, 3]);
+        var calls = 0;
+
+        OfficePanelContent Build(string folder)
+        {
+            calls++;
+            return new OfficePanelContent
+            {
+                Html = "error",
+                ImageFolder = folder,
+                RenderError = new InvalidDataException("damaged package"),
+            };
+        }
+
+        var first = OfficePanelCache.Get(path, Build);
+        var second = OfficePanelCache.Get(path, Build);
+
+        try
+        {
+            Assert.Equal(2, calls,
+                "a damaged-file result is retried instead of reused from the cache");
+            Assert.True(first.RenderError is not null && second.RenderError is not null,
+                "both requests retain the actionable failure");
+        }
+        finally
+        {
+            OfficeImageStore.Cleanup(first.ImageFolder);
+            OfficeImageStore.Cleanup(second.ImageFolder);
+        }
+    }
+
     public void ClosingAPanelDoesNotDamageTheCache()
     {
         var path = Path.Combine(Root, "kept.docx");

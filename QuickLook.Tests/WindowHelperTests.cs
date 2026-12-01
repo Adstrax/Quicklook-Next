@@ -17,6 +17,7 @@
 
 using QuickLook.Common.Helpers;
 using System.Windows;
+using System.Windows.Interop;
 
 namespace QuickLook.Tests;
 
@@ -46,5 +47,34 @@ internal class WindowHelperTests
         WindowHelper.SetIsInternalHost(window, false);
         Assert.False(WindowHelper.GetIsInternalHost(window),
             "the marker is not sticky");
+    }
+
+    public void MonitorGeometryCanBeQueriedWithoutWinForms()
+    {
+        var window = new Window
+        {
+            Width = 120,
+            Height = 80,
+            ShowInTaskbar = false,
+        };
+
+        try
+        {
+            var hwnd = new WindowInteropHelper(window).EnsureHandle();
+            var workArea = WindowHelper.GetDesktopRectFromWindowInPixel(hwnd);
+            var monitorBounds = WindowHelper.GetMonitorBoundsFromWindowInPixel(hwnd);
+            var deviceName = WindowHelper.GetMonitorDeviceNameFromWindow(hwnd);
+
+            Assert.True(workArea.Width > 0 && workArea.Height > 0,
+                "the working area comes from the monitor that owns the HWND");
+            Assert.True(monitorBounds.Width >= workArea.Width,
+                "the full monitor is at least as large as its working area");
+            Assert.False(string.IsNullOrWhiteSpace(deviceName),
+                "the monitor device name is available for move detection");
+        }
+        finally
+        {
+            window.Close();
+        }
     }
 }

@@ -89,6 +89,7 @@ public partial class ViewerWindow : Window
     // preview switch flashed through the transparent pages (Markdown especially), so an
     // unchanged backdrop is applied only once.
     private string _lastBackgroundKey;
+    private HwndSource _hwndSource;
 
     /// <summary>
     /// v6.1.1: WPF exposes no IsClosed. The manager keeps the closed instance for one
@@ -180,8 +181,8 @@ public partial class ViewerWindow : Window
             // v6.1.1: WPF has no IsClosed, but the manager now keeps the closed
             // instance until its Background rebuild, and must not Show it again.
             IsClosedWindow = true;
-            // v5.2.0: SystemEvents is process wide - the window must let go of it.
-            Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
+            _hwndSource?.RemoveHook(WindowProcedure);
+            _hwndSource = null;
             StopTopBarPolling();
             StopTopBarHideWatch();
             StopBusyIndicatorDelay();
@@ -369,15 +370,8 @@ public partial class ViewerWindow : Window
         // wrong screen, so both re-fit (see RefitForCurrentScreen).
         LocationChanged += (_, _) => CheckForMonitorChange();
 
-        try
-        {
-            Microsoft.Win32.SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
-        }
-        catch (Exception ex)
-        {
-            // SystemEvents needs a message pump; if it refuses, the DPI path still works.
-            Debug.WriteLine(ex.Message);
-        }
+        _hwndSource = HwndSource.FromHwnd(new WindowInteropHelper(this).Handle);
+        _hwndSource?.AddHook(WindowProcedure);
 
         if (_layeredAcrylic)
         {
@@ -425,17 +419,23 @@ public partial class ViewerWindow : Window
     }
 
     /// <summary>
-    /// v5.2.0: the display settings changed - a resolution change, a new monitor, another scaling.
-    /// The event arrives on a background thread and the window is a DispatcherObject, so the
-    /// re-fit is queued on the UI thread (and does nothing when the size is still right).
+    /// Window messages replace SystemEvents here. WinForms Screen and SystemEvents
+    /// both create process-wide hidden broadcast windows that can crash during
+    /// Windows shutdown; WM_DISPLAYCHANGE already arrives on this window's UI
+    /// thread and carries the event we need.
     /// </summary>
-    private void OnDisplaySettingsChanged(object sender, EventArgs e)
+    private nint WindowProcedure(nint hwnd, int message, nint wParam, nint lParam, ref bool handled)
     {
+        const int WM_DISPLAYCHANGE = 0x007E;
+        if (message != WM_DISPLAYCHANGE)
+            return IntPtr.Zero;
+
         // A scaling change can arrive as a plain display-settings change as well; re-reporting the
         // window's scale is free when nothing changed (see DisplayScale.Notify).
         DisplayScale.Notify(VisualTreeHelper.GetDpi(this).PixelsPerDip);
 
         Dispatcher.BeginInvoke(new Action(RefitForCurrentScreen), DispatcherPriority.Loaded);
+        return IntPtr.Zero;
     }
 
     protected override void OnActivated(EventArgs e)

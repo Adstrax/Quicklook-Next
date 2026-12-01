@@ -11,6 +11,7 @@ using PureSharpCompress.Common;
 using QuickLook.Plugin.ArchiveViewer.ArchiveFile;
 using System;
 using System.IO;
+using System.Linq;
 
 namespace QuickLook.Tests;
 
@@ -70,5 +71,27 @@ internal class ArchiveCompatibilityTests
 
         Assert.True(safe.Length <= 128, "temporary file name stays below the Windows length budget");
         Assert.Equal(".pdf", Path.GetExtension(safe), "the viewer still receives the original extension");
+    }
+
+    public void ParsesArchivePathsWithoutWindowsFileSystemRules()
+    {
+        var normalized = ArchivePath.Normalize(@"/docs//./reports\bad:name?.txt/");
+
+        Assert.Equal(@"docs\reports\bad:name?.txt", normalized,
+            "archive separators and dot segments are normalized");
+        Assert.Equal("bad:name?.txt", ArchivePath.GetFileName(normalized),
+            "an archive file name may contain characters Windows rejects");
+        Assert.Equal(@"docs\reports", ArchivePath.GetDirectoryName(normalized),
+            "the archive parent is obtained without using Path.GetDirectoryName");
+    }
+
+    public void ProducesEveryAncestorPathOnce()
+    {
+        var ancestors = ArchivePath.GetAncestorPaths(@"docs\reports\2026\summary.pdf").ToArray();
+
+        Assert.Equal(4, ancestors.Length, "every nested folder and the file are returned");
+        Assert.Equal(@"docs", ancestors[0], "the first ancestor");
+        Assert.Equal(@"docs\reports\2026", ancestors[2], "the immediate parent");
+        Assert.Equal(@"docs\reports\2026\summary.pdf", ancestors[3], "the leaf entry");
     }
 }
