@@ -82,6 +82,54 @@ internal class DocxToHtmlTests : SettingsFixture
         }
     }
 
+    public void OutlineUsesWordLevelsAndLinksEachHeadingOnce()
+    {
+        var path = Path.Combine(Root, "outline.docx");
+        using (var archive = ZipFile.Open(path, ZipArchiveMode.Create))
+        {
+            Add(archive, "word/document.xml",
+                """
+                <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                  <w:body>
+                    <w:sdt><w:sdtContent>
+                      <w:p><w:pPr><w:pStyle w:val="TOC2"/></w:pPr><w:r><w:t>Section</w:t><w:tab/><w:t>1</w:t></w:r></w:p>
+                    </w:sdtContent></w:sdt>
+                    <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Chapter</w:t></w:r></w:p>
+                    <w:p><w:pPr><w:outlineLvl w:val="1"/><w:numPr><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>Section</w:t></w:r></w:p>
+                    <w:p><w:pPr><w:pStyle w:val="CustomChild"/></w:pPr><w:r><w:t>Subsection</w:t></w:r></w:p>
+                    <w:p><w:pPr><w:pStyle w:val="Heading1"/><w:outlineLvl w:val="9"/></w:pPr><w:r><w:t>Body text</w:t></w:r></w:p>
+                  </w:body>
+                </w:document>
+                """);
+            Add(archive, "word/styles.xml",
+                """
+                <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                  <w:style w:type="paragraph" w:styleId="CustomChild"><w:basedOn w:val="CustomBase"/></w:style>
+                  <w:style w:type="paragraph" w:styleId="CustomBase"><w:pPr><w:outlineLvl w:val="2"/></w:pPr></w:style>
+                </w:styles>
+                """);
+        }
+
+        var imageFolder = OfficeImageStore.CreateFolder();
+        try
+        {
+            var content = DocxToHtml.Convert(path, imageFolder, "test.local");
+            Assert.Equal(3, content.Navigation.Count, "the TOC entry shares its heading's navigation row");
+            Assert.Equal(new OfficeNavEntry("Section", "nav-2", 1), content.Navigation[1],
+                "a numbered heading uses its explicit level and keeps the TOC link");
+            Assert.Equal(new OfficeNavEntry("Subsection", "h2", 2), content.Navigation[2],
+                "a custom style inherits its outline level");
+            Assert.True(content.Html.Contains("<h2 id=\"nav-2\"", StringComparison.Ordinal),
+                "the numbered heading receives a scroll target");
+            Assert.True(content.Html.Contains("href=\"#nav-2\"", StringComparison.Ordinal),
+                "the table of contents links to the section");
+        }
+        finally
+        {
+            OfficeImageStore.Cleanup(imageFolder);
+        }
+    }
+
     public void EmbeddedChartIsRenderedWithTheSharedChartRenderer()
     {
         var path = Path.Combine(Root, "chart.docx");

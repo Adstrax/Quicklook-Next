@@ -74,7 +74,7 @@ internal static class DocxToHtml
                     imageFolder);
             }
 
-            var styleNames = BuildStyleMap(styles);
+            var paragraphStyles = BuildStyleMap(styles);
             var numberingFormats = BuildNumberingFormats(numbering);
 
             var body = document.Root?.Element(W + "body");
@@ -101,13 +101,18 @@ internal static class DocxToHtml
             // field - the reported file points at _Toc228813823 while its body carries _Toc224322068 - so a
             // row has to be matched to the paragraph it *names* instead of trusted. The pass also gives every
             // paragraph an index, which is what the rendered ids and the rail's targets use.
-            var paragraphs = body?.Elements(W + "p").ToList() ?? [];
+            var blocks = body is null ? [] : DocumentBlocks(body).ToList();
+            var paragraphs = blocks.Where(node => node.Name == W + "p").ToList();
+            var headingLevels = new int[paragraphs.Count];
             var byText = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             var tocRows = new List<(int Index, OfficeTocRow Row)>();
             for (var i = 0; i < paragraphs.Count; i++)
             {
-                var styleId = paragraphs[i].Element(W + "pPr")?.Element(W + "pStyle")?.Attribute(W + "val")?.Value;
-                var styleName = styleId is not null && styleNames.TryGetValue(styleId, out var n) ? n : null;
+                var properties = paragraphs[i].Element(W + "pPr");
+                var styleId = (string)properties?.Element(W + "pStyle")?.Attribute(W + "val");
+                var styleName = styleId is not null && paragraphStyles.TryGetValue(styleId, out var style)
+                    ? (string)style.Element(W + "name")?.Attribute(W + "val")
+                    : null;
                 var level = TocLevel(styleId, styleName);
                 if (level > 0)
                 {
@@ -118,6 +123,7 @@ internal static class DocxToHtml
                 }
 
                 var text = Normalize(Flatten(paragraphs[i]));
+                headingLevels[i] = GetHeadingLevel(properties, styleId, styleName, paragraphStyles);
                 if (text.Length > 0 && !byText.ContainsKey(text))
                     byText[text] = i;
             }
@@ -153,10 +159,11 @@ internal static class DocxToHtml
 
                     blankRun = blank;
 
-                    var item = ParagraphToHtml(node, styleNames, numberingFormats, rels, archive,
+                    var tocTarget = tocTargets.TryGetValue(index, out var target) ? target : (int?)null;
+                    var item = ParagraphToHtml(node, headingLevels[index], numberingFormats, rels, archive,
                         imageFolder, imageHost, ref imageCount, outline, ref headingIndex,
                         index, tocByIndex.TryGetValue(index, out var row) ? row : null,
-                        tocTargets.TryGetValue(index, out var target) ? target : (int?)null,
+                        tocTarget, tocTarget is { } targetIndex && headingLevels[targetIndex] > 0,
                         navTargets);
                     if (item is null)
                         return;
@@ -176,13 +183,6 @@ internal static class DocxToHtml
                     FlushListBuffer();
                     html.Append(TableToHtml(node, rels, archive, imageFolder, imageHost, ref imageCount));
                 }
-                else if (node.Name == W + "sdt")
-                {
-                    // v5.7.0: Word wraps whole blocks (a TOC, cover-page fields) in a structured document
-                    // tag; its content is what the reader is meant to see.
-                    foreach (var inner in node.Descendants(W + "sdtContent").SelectMany(c => c.Elements()))
-                        RenderBlock(inner, -1);
-                }
             }
 
             if (body is not null)
@@ -193,8 +193,9 @@ internal static class DocxToHtml
                 // reader was shown were not the document's own. A single column also has neither the bands of
                 // backdrop a sheet leaves when the window is not the paper's shape, nor a blank foot on a page
                 // whose content happens to be short.
-                foreach (var node in body.Elements().ToList())
-                    RenderBlock(node, node.Name == W + "p" ? paragraphs.IndexOf(node) : -1);
+                var index = 0;
+                foreach (var node in blocks)
+                    RenderBlock(node, node.Name == W + "p" ? index++ : -1);
 
                 FlushListBuffer();
             }
@@ -270,18 +271,31 @@ internal static class DocxToHtml
         return map;
     }
 
-    private static Dictionary<string, string> BuildStyleMap(XDocument styles)
+    private static IEnumerable<XElement> DocumentBlocks(XElement container)
     {
-        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var node in container.Elements())
+        {
+            if (node.Name == W + "p" || node.Name == W + "tbl")
+                yield return node;
+            else if (node.Name == W + "sdt" && node.Element(W + "sdtContent") is { } content)
+            {
+                foreach (var block in DocumentBlocks(content))
+                    yield return block;
+            }
+        }
+    }
+
+    private static Dictionary<string, XElement> BuildStyleMap(XDocument styles)
+    {
+        var map = new Dictionary<string, XElement>(StringComparer.OrdinalIgnoreCase);
         if (styles?.Root is null)
             return map;
 
         foreach (var style in styles.Root.Elements(W + "style"))
         {
             var id = (string)style.Attribute(W + "styleId");
-            var name = (string)style.Element(W + "name")?.Attribute(W + "val");
-            if (!string.IsNullOrEmpty(id) && !string.IsNullOrEmpty(name))
-                map[id] = name;
+            if (!string.IsNullOrEmpty(id) && (string)style.Attribute(W + "type") is null or "paragraph")
+                map[id] = style;
         }
 
         return map;
@@ -367,7 +381,7 @@ internal static class DocxToHtml
 
     private static ParagraphResult ParagraphToHtml(
         XElement paragraph,
-        Dictionary<string, string> styleNames,
+        int headingLevel,
         Dictionary<string, string> numberingFormats,
         Dictionary<string, string> rels,
         ZipArchive archive,
@@ -379,20 +393,17 @@ internal static class DocxToHtml
         int index,
         OfficeTocRow tocRow,
         int? tocTarget,
+        bool targetIsHeading,
         HashSet<int> navTargets)
     {
         var pPr = paragraph.Element(W + "pPr");
-        var styleId = pPr?.Element(W + "pStyle")?.Attribute(W + "val")?.Value;
-        var styleName = styleId is not null && styleNames.TryGetValue(styleId, out var n) ? n : null;
-        var headingLevel = HeadingLevel(styleId, styleName);
-        var tocLevel = TocLevel(styleId, styleName);
         var anchor = AnchorOf(paragraph);
 
         var numId = pPr?.Element(W + "numPr")?.Element(W + "numId")?.Attribute(W + "val")?.Value;
         var isListItem = numId is not null;
 
-        if (tocLevel > 0)
-            return new ParagraphResult(TocRowToHtml(tocRow, tocLevel, tocTarget, outline), false);
+        if (tocRow is not null)
+            return new ParagraphResult(TocRowToHtml(tocRow, tocTarget, targetIsHeading, outline), false);
 
         var sb = new StringBuilder();
         AppendInline(sb, paragraph, rels, archive, imageFolder, imageHost, ref imageCount);
@@ -409,7 +420,7 @@ internal static class DocxToHtml
             ? $" id=\"{WebUtility.HtmlEncode(navId ?? anchor)}\""
             : string.Empty;
 
-        if (isListItem)
+        if (isListItem && headingLevel == 0)
         {
             var fmt = numId is not null && numberingFormats.TryGetValue(numId, out var f) ? f : null;
             var ordered = fmt is "decimal" or "lowerLetter" or "upperLetter" or "lowerRoman" or "upperRoman";
@@ -422,7 +433,7 @@ internal static class DocxToHtml
             var id = navId ?? anchor ?? $"h{++headingIndex}";
             var text = Flatten(paragraph).Trim();
             if (text.Length > 0)
-                outline.Add(new OfficeNavEntry(text, id, Math.Min(headingLevel - 1, 3)));
+                outline.Add(new OfficeNavEntry(text, id, headingLevel - 1));
 
             // A heading can be the outline's target even when Word has no bookmark on it. The generated id must
             // be emitted too, otherwise selecting that row - or reporting the current row while scrolling -
@@ -441,11 +452,8 @@ internal static class DocxToHtml
     /// entry cannot be matched at all the row still reads as text rather than pointing nowhere.
     /// </summary>
     private static string TocRowToHtml(
-        OfficeTocRow row, int level, int? targetIndex, List<OfficeNavEntry> outline)
+        OfficeTocRow row, int? targetIndex, bool targetIsHeading, List<OfficeNavEntry> outline)
     {
-        if (row is null)
-            return string.Empty;
-
         var target = targetIndex is { } index
             ? $"nav-{index}"
             : row.Anchor;
@@ -453,9 +461,9 @@ internal static class DocxToHtml
         // The rail is the document's outline, which for a table of contents is the table itself: a thesis
         // carries no heading styles at all, so its TOC rows are the only record of what its sections are
         // called and where each one starts.
-        if (!string.IsNullOrEmpty(row.Text))
+        if (!targetIsHeading && !string.IsNullOrEmpty(row.Text))
             outline.Add(new OfficeNavEntry(
-                row.Text, target ?? $"toc-{outline.Count}", Math.Min(level - 1, 3)));
+                row.Text, target ?? $"toc-{outline.Count}", row.Level - 1));
 
         var style = row.Bold ? " class=\"toc-text toc-bold\"" : " class=\"toc-text\"";
         var body =
@@ -467,7 +475,7 @@ internal static class DocxToHtml
             ? body
             : $"<a href=\"#{WebUtility.HtmlEncode(target)}\">{body}</a>";
 
-        return $"<div class=\"toc-row toc-l{Math.Min(level, 9)}\">{content}</div>";
+        return $"<div class=\"toc-row toc-l{row.Level}\">{content}</div>";
     }
 
     /// <summary>
@@ -549,7 +557,32 @@ internal static class DocxToHtml
         return int.TryParse(digits, out var level) && level is >= 1 and <= 9 ? level : 0;
     }
 
-    private static int HeadingLevel(string styleId, string styleName)
+    private static int GetHeadingLevel(
+        XElement properties, string styleId, string styleName, Dictionary<string, XElement> styles)
+    {
+        var level = ReadOutlineLevel(properties);
+        var currentStyle = styleId;
+        // Limit the walk to the number of styles in case a document has a circular basedOn chain.
+        for (var i = 0; level is null && i < styles.Count && currentStyle is not null &&
+             styles.TryGetValue(currentStyle, out var style); i++)
+        {
+            level = ReadOutlineLevel(style.Element(W + "pPr"));
+            currentStyle = (string)style.Element(W + "basedOn")?.Attribute(W + "val");
+        }
+
+        return level ?? HeadingLevelFromName(styleId, styleName);
+    }
+
+    private static int? ReadOutlineLevel(XElement properties)
+    {
+        var value = (string)properties?.Element(W + "outlineLvl")?.Attribute(W + "val");
+        // Word uses zero-based heading levels, with 9 reserved for body text.
+        return int.TryParse(value, out var level) && level is >= 0 and <= 9
+            ? level == 9 ? 0 : level + 1
+            : null;
+    }
+
+    private static int HeadingLevelFromName(string styleId, string styleName)
     {
         var probe = string.Empty;
         if (!string.IsNullOrEmpty(styleName))
@@ -560,7 +593,7 @@ internal static class DocxToHtml
         if (probe.Contains("heading") || probe.Contains("标题") || probe.Contains("titre") ||
             probe.Contains("rubrik") || probe.Contains("überschrift"))
         {
-            for (var i = 1; i <= 6; i++)
+            for (var i = 1; i <= 9; i++)
             {
                 if (probe.EndsWith(i.ToString()) || probe.EndsWith($" {i}") ||
                     (probe.Contains("标题") && probe.Contains(i.ToString())))
@@ -860,11 +893,14 @@ internal static class DocxToHtml
                 var cellHtml = new StringBuilder();
                 foreach (var p in cell.Elements(W + "p"))
                 {
-                    var para = ParagraphToHtml(p, new Dictionary<string, string>(),
+                    var properties = p.Element(W + "pPr");
+                    var styleId = (string)properties?.Element(W + "pStyle")?.Attribute(W + "val");
+                    var level = ReadOutlineLevel(properties) ?? HeadingLevelFromName(styleId, null);
+                    var para = ParagraphToHtml(p, level,
                         new Dictionary<string, string>(), rels,
                         archive, imageFolder, imageHost, ref imageCount,
                         new List<OfficeNavEntry>(), ref UnusedHeadingIndex,
-                        -1, null, null, EmptyNavTargets);
+                        -1, null, null, false, EmptyNavTargets);
                     cellHtml.Append(para.IsListItem ? "<div>" + para.Html + "</div>" : para.Html);
                 }
 

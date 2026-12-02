@@ -1,111 +1,127 @@
-﻿# bench.ps1 - preview latency benchmark
-#
-# Relies on the hidden /test-timing hook built into QuickLookNext: every time a preview's content
-# becomes ready (the spinner disappears), the resident instance appends a timestamp with the file path to
-# %TEMP%\ql-smoke\timing.txt. This script issues one preview request per test file and computes the
-# latency as "request time -> ready time".
-#
-# Usage: .\bench.ps1 [-Rounds 2]
-# Prerequisite: run test.ps1 first (it prepares the test files and builds), or build Release yourself.
-
-param([int]$Rounds = 2)
+# Preview latency benchmark. Run test.ps1 first to build and prepare fixtures.
+# Usage: .\bench.ps1 [-Rounds 20] [-TimeoutSeconds 10]
+param(
+    [ValidateRange(1, 1000)][int]$Rounds = 20,
+    [ValidateRange(1, 120)][int]$TimeoutSeconds = 10
+)
 
 $ErrorActionPreference = 'Stop'
-$root = Split-Path -Parent $MyInvocation.MyCommand.Path
-$exe = Join-Path $root 'Build\Release\QuickLook-Next.exe'
-# v1.2.36: keep bench files inside the repository instead of the C: temp
-# folder; the app's diagnostics follow via QL_SMOKE_DIR.
-$smoke = Join-Path $root 'ql-smoke'
-$env:QL_SMOKE_DIR = $smoke
-$env:QL_INSTANCE_SUFFIX = 'bench'
-$timing = Join-Path $smoke 'timing.txt'
-$startup = Join-Path $smoke 'startup.txt'
-
-if (-not (Test-Path $exe)) {
-    throw "$exe not found - run test.ps1 to build first"
-}
-
-$fileNames = @('test.png', 'test.txt', 'test.md', 'test.json', 'test.zip', 'test.ttf', 'test.pdf')
-$files = $fileNames | ForEach-Object { Join-Path $smoke $_ } |
-    Where-Object { Test-Path -LiteralPath $_ }
-if ($files.Count -eq 0) {
-    throw "test files are missing ($smoke) - run test.ps1 first"
-}
-
-foreach ($diagnostic in @(
-        $timing,
-        $startup,
-        (Join-Path $smoke 'plugin-load.txt'),
-        (Join-Path $smoke 'plugin-init.txt'))) {
-    if (Test-Path -LiteralPath $diagnostic) {
-        Remove-Item -LiteralPath $diagnostic -Force
+$exe = Join-Path $PSScriptRoot 'Build\Release\QuickLook-Next.exe'
+$smoke = Join-Path $PSScriptRoot 'ql-smoke'
+$png = Join-Path $smoke 'test.png'
+$pdf = Join-Path $smoke 'test.pdf'
+foreach ($path in @($exe, $png, $pdf)) {
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+        throw "Missing benchmark input: $path. Run test.ps1 first."
     }
 }
 
-$p = Start-Process -FilePath $exe -ArgumentList '/autorun', '/test-timing', '/test-startup' -PassThru
-$requests = [System.Collections.Generic.List[object]]::new()
+$instance = "bench-$([guid]::NewGuid().ToString('N'))"
+$runDir = New-Item -ItemType Directory -Path (Join-Path $smoke $instance)
+$secondPng = Join-Path $runDir.FullName 'test-second.png'
+Copy-Item -LiteralPath $png -Destination $secondPng
+$timing = Join-Path $runDir.FullName 'timing.txt'
+$phases = Join-Path $runDir.FullName 'preview-phases.txt'
+$startup = Join-Path $runDir.FullName 'startup.txt'
+$childEnvironment = @{ QL_SMOKE_DIR = $runDir.FullName; QL_INSTANCE_SUFFIX = $instance }
+
+function Read-Diagnostic([string]$Path) {
+    if (Test-Path -LiteralPath $Path) {
+        Get-Content -LiteralPath $Path
+    }
+}
+
+function Find-Timestamp([string]$Log, [string]$Suffix, [datetime]$Since) {
+    foreach ($line in Read-Diagnostic $Log) {
+        $separator = $line.IndexOf('|')
+        if ($separator -lt 0 -or $line.Substring($separator + 1) -ine $Suffix) {
+            continue
+        }
+        $stamp = [datetime]::MinValue
+        if ([datetime]::TryParse($line.Substring(0, $separator),
+                [Globalization.CultureInfo]::InvariantCulture,
+                [Globalization.DateTimeStyles]::RoundtripKind, [ref]$stamp) -and $stamp -ge $Since) {
+            return $stamp
+        }
+    }
+}
+
+function Measure-Preview([string]$Scenario, [string]$Path) {
+    $requested = [datetime]::UtcNow
+    & $exe $Path | Out-Null
+    $deadline = $requested.AddSeconds($TimeoutSeconds)
+    do {
+        $ready = Find-Timestamp $timing $Path $requested
+        if ($ready) { break }
+        Start-Sleep -Milliseconds 25
+    } while ([datetime]::UtcNow -lt $deadline -and -not $resident.HasExited)
+
+    $show = Find-Timestamp $phases "show|$Path" $requested
+    [pscustomobject]@{
+        Scenario = $Scenario
+        File = [IO.Path]::GetFileName($Path)
+        ShowMs = if ($show) { ($show - $requested).TotalMilliseconds }
+        ReadyMs = if ($ready -and $ready -le $deadline) { ($ready - $requested).TotalMilliseconds }
+    }
+}
+
+function Get-Percentile($Values, [double]$Percentile) {
+    $sorted = @($Values | Sort-Object)
+    if ($sorted.Count) {
+        $index = [int][math]::Ceiling($Percentile * $sorted.Count) - 1
+        [math]::Round($sorted[$index], 1)
+    }
+}
+
+$resident = Start-Process -FilePath $exe -ArgumentList '/autorun', '/test-timing', '/test-startup' -WindowStyle Hidden -Environment $childEnvironment -PassThru
+$results = [System.Collections.Generic.List[object]]::new()
+$originalSuffix = $env:QL_INSTANCE_SUFFIX
 try {
-    Start-Sleep -Seconds 14   # wait for the plugins to finish loading
-    foreach ($round in 1..$Rounds) {
-        foreach ($f in $files) {
-            $t0 = Get-Date
-            & $exe $f | Out-Null
-            $requests.Add([pscustomobject]@{ Path = $f; RequestTime = $t0 })
-            Start-Sleep -Seconds 15   # leave plenty of time for the preview to finish
+    $env:QL_INSTANCE_SUFFIX = $instance
+    $startupDeadline = [datetime]::UtcNow.AddSeconds(45)
+    while (-not (Read-Diagnostic $startup | Where-Object { $_ -match '\|plugins-inited$' })) {
+        if ($resident.HasExited -or [datetime]::UtcNow -ge $startupDeadline) {
+            throw "Benchmark instance did not initialize. Diagnostics: $runDir"
+        }
+        Start-Sleep -Milliseconds 100
+    }
+
+    $results.Add((Measure-Preview 'First (after plugin init)' $png))
+    for ($round = 1; $round -le $Rounds -and $null -ne $results[-1].ReadyMs; $round++) {
+        foreach ($sample in @(
+            @{ Scenario = 'Image to image'; Path = $secondPng },
+            @{ Scenario = 'Image to PDF'; Path = $pdf },
+            @{ Scenario = 'PDF to image'; Path = $png }
+        )) {
+            $results.Add((Measure-Preview $sample.Scenario $sample.Path))
+            if ($null -eq $results[-1].ReadyMs) { break }
         }
     }
 }
 finally {
-    Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+    $env:QL_INSTANCE_SUFFIX = $originalSuffix
+    Stop-Process -Id $resident.Id -Force -ErrorAction SilentlyContinue
 }
 
-if (-not (Test-Path -LiteralPath $timing)) {
-    Write-Host "no timing entries were produced (timing.txt is missing)" -ForegroundColor Red
-    exit 1
-}
-
-# Parse the ready timestamps (grouped by file path; the same file may have entries from several rounds)
-$ready = @{}
-foreach ($line in Get-Content -LiteralPath $timing) {
-    $parts = $line.Split('|')
-    if ($parts.Count -lt 2) { continue }
-    $t = [DateTime]::Parse($parts[0]).ToLocalTime()
-    $path = $parts[1]
-    if (-not $ready.ContainsKey($path)) {
-        $ready[$path] = [System.Collections.Generic.List[DateTime]]::new()
-    }
-    $ready[$path].Add($t)
-}
-
-# Match each request with the earliest ready entry that comes after the request time
-$results = [System.Collections.Generic.List[object]]::new()
-foreach ($r in $requests) {
-    $candidates = @($ready[$r.Path] | Where-Object { $_ -ge $r.RequestTime.AddSeconds(-2) })
-    if ($candidates.Count -gt 0) {
-        $rt = ($candidates | Sort-Object)[0]
-        $latency = [math]::Round(($rt - $r.RequestTime).TotalMilliseconds, 0)
-        $results.Add([pscustomobject]@{ File = [IO.Path]::GetFileName($r.Path); LatencyMs = $latency })
-        $ready[$r.Path].Remove($rt) | Out-Null
-    }
-    else {
-        $results.Add([pscustomobject]@{ File = [IO.Path]::GetFileName($r.Path); LatencyMs = $null })
-    }
-}
-
-Write-Host "Per-run results:" -ForegroundColor Cyan
 $results | Format-Table -AutoSize
-
-Write-Host "Summary (ms):" -ForegroundColor Cyan
-$results | Group-Object File | ForEach-Object {
-    $lats = @($_.Group | Where-Object { $null -ne $_.LatencyMs } | Select-Object -ExpandProperty LatencyMs)
+Write-Host 'Latency in ms (nearest-rank percentiles; show = app show phase)' -ForegroundColor Cyan
+$results | Group-Object Scenario | ForEach-Object {
+    $show = @($_.Group | Where-Object { $null -ne $_.ShowMs } | ForEach-Object ShowMs)
+    $ready = @($_.Group | Where-Object { $null -ne $_.ReadyMs } | ForEach-Object ReadyMs)
     [pscustomobject]@{
-        File = $_.Name
-        Runs = $lats.Count
-        Average = if ($lats.Count) { [math]::Round(($lats | Measure-Object -Average).Average, 0) } else { 'N/A' }
-        Fastest = if ($lats.Count) { ($lats | Measure-Object -Minimum).Minimum } else { 'N/A' }
-        Slowest = if ($lats.Count) { ($lats | Measure-Object -Maximum).Maximum } else { 'N/A' }
+        Scenario = $_.Name
+        Requests = $_.Count
+        Ready = $ready.Count
+        ShowP50 = Get-Percentile $show 0.50
+        ShowP95 = Get-Percentile $show 0.95
+        ReadyP50 = Get-Percentile $ready 0.50
+        ReadyP95 = Get-Percentile $ready 0.95
     }
 } | Format-Table -AutoSize
+Write-Host "Diagnostics: $runDir"
+if ($null -eq $results[-1].ReadyMs) {
+    throw 'A preview timed out. The benchmark stopped to avoid mixing late events into later samples.'
+}
 
 if (Test-Path -LiteralPath $startup) {
     $startupLines = Get-Content -LiteralPath $startup
@@ -166,5 +182,5 @@ function Show-PluginTiming([string]$Path, [string]$Title) {
         Format-Table -AutoSize
 }
 
-Show-PluginTiming (Join-Path $smoke 'plugin-load.txt') 'Plugin load timings (ms):'
-Show-PluginTiming (Join-Path $smoke 'plugin-init.txt') 'Plugin init timings (ms):'
+Show-PluginTiming (Join-Path $runDir.FullName 'plugin-load.txt') 'Plugin load timings (ms):'
+Show-PluginTiming (Join-Path $runDir.FullName 'plugin-init.txt') 'Plugin init timings (ms):'

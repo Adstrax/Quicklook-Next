@@ -33,12 +33,14 @@ internal static class ArchiveTreeSearch
         if (terms.Length == 0)
             return results;
 
+        for (var i = 0; i < terms.Length; i++)
+            terms[i] = terms[i].Replace('/', '\\');
+
         foreach (var entry in entries)
         {
-            cancellationToken.ThrowIfCancellationRequested();
             var branch = BuildBranch(entry, terms, cancellationToken);
             if (branch != null)
-                results.Add(Materialize(branch, null, query));
+                results.Add(Materialize(branch, null, query, cancellationToken));
         }
 
         return results;
@@ -81,16 +83,15 @@ internal static class ArchiveTreeSearch
     private static bool Matches(ArchiveFileEntry entry, IReadOnlyList<string> terms)
     {
         var name = entry.Name ?? string.Empty;
-        var path = ArchivePath.Normalize(entry.ArchivePath);
-
+        string path = null;
         foreach (var term in terms)
         {
-            var normalizedTerm = term.Replace('/', '\\');
-            if (name.IndexOf(normalizedTerm, StringComparison.OrdinalIgnoreCase) < 0 &&
-                path.IndexOf(normalizedTerm, StringComparison.OrdinalIgnoreCase) < 0)
-            {
+            if (name.Contains(term, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            path ??= ArchivePath.Normalize(entry.ArchivePath);
+            if (!path.Contains(term, StringComparison.OrdinalIgnoreCase))
                 return false;
-            }
         }
 
         return true;
@@ -99,8 +100,10 @@ internal static class ArchiveTreeSearch
     private static ArchiveFileEntry Materialize(
         SearchBranch branch,
         ArchiveFileEntry parent,
-        string query)
+        string query,
+        CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var source = branch.Source;
         var entry = new ArchiveFileEntry(
             source.Name,
@@ -117,7 +120,7 @@ internal static class ArchiveTreeSearch
         };
 
         foreach (var child in branch.Children)
-            _ = Materialize(child, entry, query);
+            _ = Materialize(child, entry, query, cancellationToken);
 
         return entry;
     }
