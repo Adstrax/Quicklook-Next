@@ -7,7 +7,7 @@
 // the Free Software Foundation, either version 3 of the License, or
 // (at your option) any later version.
 
-using QuickLook.Plugin.PDFViewer;
+using QuickLook.Common.Helpers;
 using System;
 using System.Windows;
 
@@ -21,8 +21,8 @@ internal class PdfWindowSizingTests
 
     public void TheFixedRailDoesNotSqueezeAPortraitPage()
     {
-        var size = PdfWindowSizing.FitPageAndRail(A2Page, Screen, 0.9d, showRail: true);
-        var pageWidth = size.Width - PdfWindowSizing.ThumbnailRailWidth;
+        var size = DocumentWindowSizing.FitPageAndRail(A2Page, Screen, 0.9d, showRail: true);
+        var pageWidth = size.Width - DocumentWindowSizing.RailWidth;
         var pageHeight = size.Height;
 
         Assert.True(pageWidth > 0d && pageHeight > 0d, "the page area remains usable");
@@ -34,35 +34,35 @@ internal class PdfWindowSizingTests
 
     public void A4AndA2BothUseTheCompleteReadingArea()
     {
-        var a2 = PdfWindowSizing.FitPageAndRail(A2Page, Screen, 0.9d, showRail: true);
-        var a4 = PdfWindowSizing.FitPageAndRail(A4Page, Screen, 0.9d, showRail: true);
+        var a2 = DocumentWindowSizing.FitPageAndRail(A2Page, Screen, 0.9d, showRail: true);
+        var a4 = DocumentWindowSizing.FitPageAndRail(A4Page, Screen, 0.9d, showRail: true);
 
         Assert.True(Math.Abs(a2.Height - a4.Height) < 0.01d,
             "portrait pages of different physical paper sizes share the same fitted height");
         Assert.True(Math.Abs(
-            (a2.Width - PdfWindowSizing.ThumbnailRailWidth) / a2.Height -
+            (a2.Width - DocumentWindowSizing.RailWidth) / a2.Height -
             A2Page.Width / A2Page.Height) < 1e-9,
             "the A2 page fills that area with no extra vertical blank band");
     }
 
     public void ASinglePageDoesNotReserveTheRail()
     {
-        var size = PdfWindowSizing.FitPageAndRail(A2Page, Screen, 0.9d, showRail: false);
+        var size = DocumentWindowSizing.FitPageAndRail(A2Page, Screen, 0.9d, showRail: false);
         var pageWidth = size.Width;
         var pageHeight = size.Height;
 
         Assert.True(Math.Abs(pageWidth / pageHeight - A2Page.Width / A2Page.Height) < 1e-9,
             "the page still keeps its aspect ratio");
-        Assert.True(pageWidth > size.Width - PdfWindowSizing.ThumbnailRailWidth,
+        Assert.True(pageWidth > size.Width - DocumentWindowSizing.RailWidth,
             "the rail width is no longer subtracted");
     }
 
     public void UnknownInputsDoNotProduceABrokenWindow()
     {
-        Assert.Equal(new Size(), PdfWindowSizing.FitPageAndRail(
+        Assert.Equal(new Size(), DocumentWindowSizing.FitPageAndRail(
             new Size(0d, 0d), Screen, 0.9d, showRail: true),
             "an empty page has no usable window size");
-        Assert.Equal(A2Page, PdfWindowSizing.FitPageAndRail(
+        Assert.Equal(A2Page, DocumentWindowSizing.FitPageAndRail(
             A2Page, new Size(double.NaN, 0d), 0.9d, showRail: true),
             "an unknown desktop leaves the page size unchanged");
     }

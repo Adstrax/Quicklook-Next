@@ -58,6 +58,34 @@ internal class OfficePanelNavigationTests
             "selection is posted to the Office host");
     }
 
+    public void WordOutlineReservesSpaceOnlyWhileExpanded()
+    {
+        const string html = "<body><main class=\"doc-reading-area\" id=\"ql-word-reading-area\">paper</main></body>";
+        OfficeNavEntry[] entries = [new("2.1 Research background", "chapter-2", 1)];
+        var docked = OfficePanelNavigation.Inject(html, entries, 0, docked: true);
+        var floating = OfficePanelNavigation.Inject(html, entries, 0);
+
+        Assert.True(docked.Contains(
+            "body:has(> #ql-office-navigation[data-collapsed=\"false\"]){padding-left:var(--ql-word-outline-width)}",
+            StringComparison.Ordinal), "only an expanded Word outline reserves a column");
+        Assert.True(docked.Contains("--ql-level:1", StringComparison.Ordinal) &&
+            docked.Contains("2.1 Research background", StringComparison.Ordinal),
+            "the left column displays indented heading text");
+        Assert.True(docked.Contains("--ql-word-outline-requested-width,256px", StringComparison.Ordinal) &&
+            docked.Contains("aria-expanded=\"true\"", StringComparison.Ordinal) &&
+            docked.Contains("setCollapsed(!docked&&readStorage(collapsedKey)==='1',false)", StringComparison.Ordinal),
+            "Word starts expanded even when another Office outline was collapsed");
+        Assert.True(docked.Contains("background:transparent;backdrop-filter:none", StringComparison.Ordinal),
+            "the Word outline lets the preview window backdrop show through");
+        Assert.True(docked.IndexOf("<aside", StringComparison.Ordinal) <
+            docked.IndexOf("<main", StringComparison.Ordinal),
+            "Word reserves the outline column before its reading area is parsed");
+        Assert.False(floating.Contains("id=\"ql-word-docked-navigation-style\"", StringComparison.Ordinal),
+            "other Office panels keep their floating layout");
+        Assert.Equal(html, OfficePanelNavigation.Inject(html, [], 0, docked: true),
+            "a Word document without an outline uses the full reading area");
+    }
+
     public void MessagesAreRoutedOnlyForOfficeNavigation()
     {
         Assert.True(

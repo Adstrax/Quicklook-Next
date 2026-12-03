@@ -299,7 +299,7 @@ public sealed class Plugin : IViewer
         if (desktop.Width <= 0d || desktop.Height <= 0d)
             desktop = WindowHelper.GetCurrentDesktopSize();
 
-        context.PreferredSize = PdfWindowSizing.FitPageAndRail(
+        context.PreferredSize = DocumentWindowSizing.FitPageAndRail(
             _pdfControl.GetDesiredControlSize(),
             desktop,
             0.9d,

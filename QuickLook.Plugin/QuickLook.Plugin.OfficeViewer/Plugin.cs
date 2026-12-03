@@ -138,9 +138,7 @@ public sealed class Plugin : IViewer, IPreviewQuiesce
         if (context.IsLowMemoryMode)
             OfficePanelCache.Clear();
 
-        // v6.7.1: a Word document is drawn as one sheet of its own paper, and the sheet spans the page area
-        // (see DocxToHtml), so the window is asked for exactly that sheet. The outline now floats inside the
-        // page, which gives the paper the full width the old fixed rail used to consume.
+        // Allow room for Word's outline alongside the paper when the display can fit both.
         var extension = Path.GetExtension(path);
         if (extension.Equals(".docx", StringComparison.OrdinalIgnoreCase) ||
             extension.Equals(".docm", StringComparison.OrdinalIgnoreCase))
@@ -148,7 +146,15 @@ public sealed class Plugin : IViewer, IPreviewQuiesce
             var paper = DocxToHtml.ReadPaperSize(path);
             if (paper is not null)
             {
-                context.SetPreferredSizeFit(new Size { Width = paper.Width, Height = paper.Height }, 0.9d);
+                var desktop = context.HostDesktopSize;
+                if (desktop.Width <= 0d || desktop.Height <= 0d)
+                    desktop = WindowHelper.GetCurrentDesktopSize();
+                var pdfSize = DocumentWindowSizing.FitPageAndRail(
+                    new Size(paper.Width, paper.Height), desktop, 0.9d, showRail: true);
+                const double a4PortraitRatio = 210d / 297d;
+                var width = pdfSize.Height * a4PortraitRatio + OfficePanelNavigation.WordRailWidth;
+                context.PreferredSize = new Size(
+                    desktop.Width > 0d ? Math.Min(width, desktop.Width) : width, pdfSize.Height);
                 return;
             }
         }

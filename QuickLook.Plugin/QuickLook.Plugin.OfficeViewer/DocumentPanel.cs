@@ -17,7 +17,7 @@ namespace QuickLook.Plugin.OfficeViewer;
 /// </summary>
 public sealed class DocumentPanel : OfficePanelBase
 {
-    public DocumentPanel(string path)
+    public DocumentPanel(string path) : base(dockNavigation: true)
     {
         // v5.7.0: the pictures go to a temp folder served over a virtual host, so a photo-heavy
         // document no longer has to fit in one HTML string (NavigateToString stops at 2 MB).

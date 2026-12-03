@@ -10,7 +10,7 @@
 using System;
 using System.Windows;
 
-namespace QuickLook.Plugin.PDFViewer;
+namespace QuickLook.Common.Helpers;
 
 /// <summary>
 /// Chooses a PDF preview size from the page shape while treating the thumbnail rail and the page
@@ -19,11 +19,11 @@ namespace QuickLook.Plugin.PDFViewer;
 /// space above and below. The page itself reaches the reading-area edges; whitespace supplied by the
 /// PDF document remains part of the page and is never cropped.
 /// </summary>
-internal static class PdfWindowSizing
+public static class DocumentWindowSizing
 {
-    internal const double ThumbnailRailWidth = 180d;
+    public const double RailWidth = 180d;
 
-    internal static Size FitPageAndRail(Size pageSize, Size desktop, double maxRatio, bool showRail)
+    public static Size FitPageAndRail(Size pageSize, Size desktop, double maxRatio, bool showRail)
     {
         if (!IsUsable(pageSize.Width) || !IsUsable(pageSize.Height))
             return new Size();
@@ -35,7 +35,7 @@ internal static class PdfWindowSizing
         if (!IsUsable(desktop.Width) || !IsUsable(desktop.Height))
             return pageSize;
 
-        var rail = showRail ? ThumbnailRailWidth : 0d;
+        var rail = showRail ? RailWidth : 0d;
         var pageAreaWidth = Math.Max(1d, desktop.Width * ratio - rail);
         var pageAreaHeight = Math.Max(1d, desktop.Height * ratio);
         var scale = Math.Min(pageAreaWidth / pageSize.Width, pageAreaHeight / pageSize.Height);

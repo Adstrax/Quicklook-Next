@@ -42,6 +42,7 @@ public abstract class OfficePanelBase : UserControl, IDisposable
 
     private readonly Border _paper;
     private readonly WebView2 _webView;
+    private bool _waitingForFirstFrame;
     private readonly System.Drawing.Color _pageColour;
     private readonly string _pageHex;
     private readonly LatestOfficeContentRequest _contentRequests = new();
@@ -65,26 +66,34 @@ public abstract class OfficePanelBase : UserControl, IDisposable
     /// the page's own colour does not.
     /// </para>
     /// </summary>
-    protected OfficePanelBase(WpfColor? surface = null)
+    protected OfficePanelBase(WpfColor? surface = null, bool dockNavigation = false)
     {
         // Opaque, so the v3.17.0 "transparent WebView2 composites to black" issue cannot reappear.
         var page = surface ?? WpfColor.FromRgb(0xFF, 0xFF, 0xFF);
         _pageColour = System.Drawing.Color.FromArgb(page.A, page.R, page.G, page.B);
         _pageHex = $"#{page.R:X2}{page.G:X2}{page.B:X2}";
+        DockNavigation = dockNavigation;
 
         // v3.34.0: take a warm control from the pool instead of creating a new
         // Chromium controller for every document (~300-400 ms each).
         _webView = WebView2ControlPool.Acquire();
+        _waitingForFirstFrame = DockNavigation;
+        if (_waitingForFirstFrame)
+        {
+            // Keep the HWND loaded and laid out at its final size while it navigates.
+            // Moving it outside the preview hides its unpainted surface.
+            _webView.Margin = new Thickness(-16384, 0, 16384, 0);
+        }
         // v5.7.1: the page's colour, which is the colour the control is asked to use for the area its page
         // will fill. Measured, this property does not actually reach the surface the browser shows while it
         // has no frame - set to pure red, the frames of that window stayed RGB 18,18,18 with not one red
         // pixel - which is why the panel also lays a sheet and navigates to a document instead of handing
         // the page over as a string (see LaySheetAsync and NavigatePage).
-        _webView.DefaultBackgroundColor = _pageColour;
+        _webView.DefaultBackgroundColor = DockNavigation ? System.Drawing.Color.Transparent : _pageColour;
 
         _paper = new Border
         {
-            Background = new SolidColorBrush(page),
+            Background = DockNavigation ? Brushes.Transparent : new SolidColorBrush(page),
             Child = _webView,
         };
 
@@ -181,6 +190,7 @@ public abstract class OfficePanelBase : UserControl, IDisposable
 
     /// <summary>What the rail currently shows, so a selection can be acted on.</summary>
     protected IReadOnlyList<OfficeNavEntry> Navigation { get; private set; } = [];
+    private bool DockNavigation { get; }
 
     /// <summary>
     /// v5.7.0: a rail row was picked. The default scrolls the page to the row's anchor, which is what Word's
@@ -314,7 +324,8 @@ public abstract class OfficePanelBase : UserControl, IDisposable
             // v5.7.1: the sheet goes down first, and this waits for it, because the order between the two is
             // what the whole thing depends on - the sheet is only worth anything if it paints before the
             // document's page takes the surface (see LaySheetAsync). It costs what a blank page costs to load.
-            await Dispatcher.InvokeAsync(LaySheetAsync).Task.Unwrap();
+            if (!DockNavigation)
+                await Dispatcher.InvokeAsync(LaySheetAsync).Task.Unwrap();
 
             if (_disposed || _quiesced)
                 return;
@@ -362,6 +373,7 @@ public abstract class OfficePanelBase : UserControl, IDisposable
                     _webView.CoreWebView2.WebMessageReceived += _messageHandler;
                 }
 
+                PrepareFirstFrame();
                 if (url is null)
                     _webView.NavigateToString(html);
                 else
@@ -369,6 +381,26 @@ public abstract class OfficePanelBase : UserControl, IDisposable
             });
 
             return;
+        }
+    }
+
+    private void PrepareFirstFrame()
+    {
+        if (!_waitingForFirstFrame)
+            return;
+
+        var core = _webView.CoreWebView2;
+        core.NavigationCompleted -= RevealFirstFrame;
+        core.NavigationCompleted += RevealFirstFrame;
+    }
+
+    private void RevealFirstFrame(object sender, CoreWebView2NavigationCompletedEventArgs args)
+    {
+        _webView.CoreWebView2.NavigationCompleted -= RevealFirstFrame;
+        if (!_disposed && !_quiesced)
+        {
+            _waitingForFirstFrame = false;
+            _webView.Margin = new Thickness(0);
         }
     }
 
@@ -469,7 +501,7 @@ public abstract class OfficePanelBase : UserControl, IDisposable
 
         Navigation = content.Navigation ?? [];
 
-        NavigatePage(OfficePanelNavigation.Inject(content.Html, Navigation, content.SelectedIndex));
+        NavigatePage(OfficePanelNavigation.Inject(content.Html, Navigation, content.SelectedIndex, DockNavigation));
     }
 
     private void ReportRenderFailure(
@@ -523,6 +555,7 @@ public abstract class OfficePanelBase : UserControl, IDisposable
             {
                 if (_messageHandler is not null)
                     control.CoreWebView2.WebMessageReceived -= _messageHandler;
+                control.CoreWebView2.NavigationCompleted -= RevealFirstFrame;
             }
             catch (Exception e)
             {
@@ -540,6 +573,7 @@ public abstract class OfficePanelBase : UserControl, IDisposable
 
         // v3.29.0/v3.34.0: stop tracking so the idle recycler counts this control
         // as gone, then hand it back to the pool.
+        control.Margin = new Thickness(0);
         WebView2Lifecycle.Unregister(control);
         WebView2ControlPool.Release(control);
     }

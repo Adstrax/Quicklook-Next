@@ -75,6 +75,10 @@ internal static class DocxToHtml
             }
 
             var paragraphStyles = BuildStyleMap(styles);
+            var defaultParagraphStyle = paragraphStyles.Values.FirstOrDefault(style =>
+                (string)style.Attribute(W + "default") is "1" or "true" or "on");
+            var defaultParagraphProperties = styles?.Root?.Element(W + "docDefaults")
+                ?.Element(W + "pPrDefault")?.Element(W + "pPr");
             var numberingFormats = BuildNumberingFormats(numbering);
 
             var body = document.Root?.Element(W + "body");
@@ -160,7 +164,8 @@ internal static class DocxToHtml
                     blankRun = blank;
 
                     var tocTarget = tocTargets.TryGetValue(index, out var target) ? target : (int?)null;
-                    var item = ParagraphToHtml(node, headingLevels[index], numberingFormats, rels, archive,
+                    var item = ParagraphToHtml(node, headingLevels[index], paragraphStyles,
+                        defaultParagraphStyle, defaultParagraphProperties, numberingFormats, rels, archive,
                         imageFolder, imageHost, ref imageCount, outline, ref headingIndex,
                         index, tocByIndex.TryGetValue(index, out var row) ? row : null,
                         tocTarget, tocTarget is { } targetIndex && headingLevels[targetIndex] > 0,
@@ -181,7 +186,8 @@ internal static class DocxToHtml
                 {
                     blankRun = false;
                     FlushListBuffer();
-                    html.Append(TableToHtml(node, rels, archive, imageFolder, imageHost, ref imageCount));
+                    html.Append(TableToHtml(node, paragraphStyles, defaultParagraphStyle,
+                        defaultParagraphProperties, rels, archive, imageFolder, imageHost, ref imageCount));
                 }
             }
 
@@ -203,9 +209,17 @@ internal static class DocxToHtml
             var sb = new StringBuilder();
             sb.Append("<!DOCTYPE html><html><head><meta charset=\"utf-8\"><style>");
             AppendCss(sb, geometry);
-            sb.Append("</style></head><body><div class=\"doc\">")
+            sb.Append("</style></head><body><main class=\"doc-reading-area\" id=\"ql-word-reading-area\"><div class=\"doc\">")
               .Append(html)
-              .Append("</div>").Append(DocumentScript(geometry, outline)).Append("</body></html>");
+              .Append("</div></main>")
+              .Append("""
+                  <div id="ql-word-scrollbar" role="scrollbar" aria-label="Scroll document"
+                       aria-controls="ql-word-reading-area" aria-orientation="vertical" tabindex="0" hidden>
+                    <div id="ql-word-scroll-thumb"></div>
+                  </div>
+                  """)
+              .Append(DocumentScript(geometry, outline))
+              .Append("<span id=\"ql-word-layout-ready\" hidden></span></body></html>");
 
             return new OfficePanelContent
             {
@@ -382,6 +396,9 @@ internal static class DocxToHtml
     private static ParagraphResult ParagraphToHtml(
         XElement paragraph,
         int headingLevel,
+        Dictionary<string, XElement> paragraphStyles,
+        XElement defaultParagraphStyle,
+        XElement defaultParagraphProperties,
         Dictionary<string, string> numberingFormats,
         Dictionary<string, string> rels,
         ZipArchive archive,
@@ -412,8 +429,8 @@ internal static class DocxToHtml
         if (sb.Length == 0)
             sb.Append("<br>");
 
-        var alignment = Alignment(pPr);
-        var styleAttr = alignment is null ? string.Empty : $" style=\"text-align:{alignment}\"";
+        var styleAttr = ParagraphStyle(pPr, paragraphStyles, defaultParagraphStyle,
+            defaultParagraphProperties, isListItem && headingLevel == 0);
         // v5.7.0: a paragraph a TOC row resolves to gets an id of its own; a bookmark keeps its name.
         var navId = index >= 0 && navTargets.Contains(index) ? $"nav-{index}" : null;
         var idAttr = navId is not null || anchor is not null
@@ -424,7 +441,7 @@ internal static class DocxToHtml
         {
             var fmt = numId is not null && numberingFormats.TryGetValue(numId, out var f) ? f : null;
             var ordered = fmt is "decimal" or "lowerLetter" or "upperLetter" or "lowerRoman" or "upperRoman";
-            return new ParagraphResult($"<li{idAttr} data-ordered=\"{ordered}\">{sb}</li>", true);
+            return new ParagraphResult($"<li{idAttr}{styleAttr} data-ordered=\"{ordered}\">{sb}</li>", true);
         }
 
         if (headingLevel > 0)
@@ -608,16 +625,99 @@ internal static class DocxToHtml
         return 0;
     }
 
-    private static string Alignment(XElement pPr)
+    private static string ParagraphStyle(
+        XElement properties, Dictionary<string, XElement> styles, XElement defaultStyle,
+        XElement defaults, bool isListItem)
     {
-        var jc = pPr?.Element(W + "jc")?.Attribute(W + "val")?.Value;
-        return jc switch
+        var layers = new List<XElement>();
+        if (properties is not null)
+            layers.Add(properties);
+        var styleId = (string)properties?.Element(W + "pStyle")?.Attribute(W + "val");
+        var style = styleId is not null && styles.TryGetValue(styleId, out var namedStyle)
+            ? namedStyle : defaultStyle;
+        var visited = new HashSet<XElement>();
+        while (style is not null && visited.Add(style))
         {
+            if (style.Element(W + "pPr") is { } styleProperties)
+                layers.Add(styleProperties);
+            var baseId = (string)style.Element(W + "basedOn")?.Attribute(W + "val");
+            style = baseId is not null && styles.TryGetValue(baseId, out var parent) ? parent : null;
+        }
+        if (defaults is not null)
+            layers.Add(defaults);
+
+        string Read(string element, string attribute, string alternate = null)
+        {
+            foreach (var layer in layers)
+            {
+                var node = layer.Element(W + element);
+                var value = (string)node?.Attribute(W + attribute);
+                if (value is null && alternate is not null)
+                    value = (string)node?.Attribute(W + alternate);
+                if (value is not null)
+                    return value;
+            }
+            return null;
+        }
+
+        var css = new StringBuilder();
+        var alignment = Read("jc", "val") switch
+        {
+            "left" => "left",
+            "start" => "start",
             "center" => "center",
             "right" => "right",
+            "end" => "end",
             "both" or "distribute" => "justify",
             _ => null,
         };
+        if (alignment is not null)
+            css.Append("text-align:").Append(alignment).Append(';');
+
+        void AddLength(string property, double value, string unit) =>
+            css.Append(property).Append(':').Append(Number(value)).Append(unit).Append(';');
+
+        void AddTwips(string property, string value)
+        {
+            if (int.TryParse(value, out var twips))
+                AddLength(property, twips / 20d, "pt");
+        }
+
+        AddTwips("margin-top", Read("spacing", "before"));
+        AddTwips("margin-bottom", Read("spacing", "after"));
+        if (int.TryParse(Read("spacing", "line"), out var line) && line > 0)
+        {
+            var rule = Read("spacing", "lineRule");
+            if (rule is "exact")
+                AddLength("line-height", line / 20d, "pt");
+            else if (rule is "atLeast")
+                css.Append("line-height:max(1.2em,").Append(Number(line / 20d)).Append("pt);");
+            else
+                AddLength("line-height", line / 240d, string.Empty);
+        }
+
+        if (!isListItem)
+        {
+            AddTwips("margin-inline-start", Read("ind", "start", "left"));
+            AddTwips("margin-inline-end", Read("ind", "end", "right"));
+            foreach (var layer in layers)
+            {
+                var indent = layer.Element(W + "ind");
+                if (int.TryParse((string)indent?.Attribute(W + "hangingChars"), out var hangingChars))
+                    AddLength("text-indent", -hangingChars / 100d, "em");
+                else if (int.TryParse((string)indent?.Attribute(W + "firstLineChars"), out var firstLineChars))
+                    AddLength("text-indent", firstLineChars / 100d, "em");
+                else if (int.TryParse((string)indent?.Attribute(W + "hanging"), out var hanging))
+                    AddLength("text-indent", -hanging / 20d, "pt");
+                else if (int.TryParse((string)indent?.Attribute(W + "firstLine"), out var firstLine))
+                    AddLength("text-indent", firstLine / 20d, "pt");
+                else
+                    continue;
+                break;
+            }
+        }
+
+        return css.Length > 0 ? $" style=\"{css}\"" : string.Empty;
     }
 
     private static void AppendRun(
@@ -874,6 +974,9 @@ internal static class DocxToHtml
 
     private static string TableToHtml(
         XElement table,
+        Dictionary<string, XElement> paragraphStyles,
+        XElement defaultParagraphStyle,
+        XElement defaultParagraphProperties,
         Dictionary<string, string> rels,
         ZipArchive archive,
         string imageFolder,
@@ -896,7 +999,8 @@ internal static class DocxToHtml
                     var properties = p.Element(W + "pPr");
                     var styleId = (string)properties?.Element(W + "pStyle")?.Attribute(W + "val");
                     var level = ReadOutlineLevel(properties) ?? HeadingLevelFromName(styleId, null);
-                    var para = ParagraphToHtml(p, level,
+                    var para = ParagraphToHtml(p, level, paragraphStyles,
+                        defaultParagraphStyle, defaultParagraphProperties,
                         new Dictionary<string, string>(), rels,
                         archive, imageFolder, imageHost, ref imageCount,
                         new List<OfficeNavEntry>(), ref UnusedHeadingIndex,
@@ -941,32 +1045,23 @@ internal static class DocxToHtml
         // v3.17.0: fixed light paper rendering, independent of the app theme.
         var fg = "#1A1A1A";
         var border = "rgba(0,0,0,.12)";
-        var scrollThumb = "rgba(0,0,0,.28)";
-        var scrollHover = "rgba(0,0,0,.45)";
         var headerBg = "rgba(0,0,0,.04)";
         var link = "#005FB8";
-        // v5.7.0: the page area is paper-white from edge to edge, because the sheet that fills it is. A desk
-        // colour showed as blank beside and below the sheet - the scrollbar's own 8 px gutter was enough to
-        // put a band of it down the right-hand edge - so whatever the sheet does not cover is white as well.
-        var backdrop = "#FFFFFF";
-
-        // v3.17.0 fix: opaque white paper - transparent pages can composite to
-        // black on some window setups.
-        sb.Append($"html,body{{height:100%}}body{{margin:0;color:{fg};background:{backdrop};" +
+        sb.Append($"html,body{{height:100%}}body{{display:flow-root;margin:0;color:{fg};" +
             "font-family:'Segoe UI',Helvetica,Arial,sans-serif;font-size:14px;line-height:1.6}");
-        sb.Append("html{scroll-behavior:smooth}");
+        sb.Append("html{scroll-behavior:smooth;scrollbar-width:none}");
+        sb.Append("html::-webkit-scrollbar{display:none}");
         sb.Append("::-webkit-scrollbar{width:8px;height:8px}");
-        sb.Append("::-webkit-scrollbar-track{background:transparent}");
-        sb.Append($"::-webkit-scrollbar-thumb{{background:{scrollThumb};border-radius:4px}}");
-        sb.Append($"::-webkit-scrollbar-thumb:hover{{background:{scrollHover}}}");
-        sb.Append("::-webkit-scrollbar-corner{background:transparent}");
+        sb.Append("""
+            body:not(:has(> #ql-word-layout-ready)){visibility:hidden}
+            #ql-word-scrollbar{position:fixed;z-index:10;top:3px;bottom:3px;right:0;width:12px;touch-action:none}
+            #ql-word-scroll-thumb{position:absolute;top:0;right:2px;width:5px;border-radius:5px;background:rgba(0,0,0,.28)}
+            #ql-word-scrollbar:is(:hover,:focus-visible,:active) #ql-word-scroll-thumb{width:8px;background:rgba(0,0,0,.48)}
+            """);
 
-        // v5.7.0: one sheet of the section's own paper, with that paper's margins as its padding - the page a
-        // reader sees is the page Word would print, and the window is sized to it (see Plugin.Prepare). The
-        // sheet is also scaled to the width it is given (see DocumentScript), so it fills the page area edge to
-        // edge whatever the window's shape is; the scale never goes past one, so the measure can only ever be
-        // as wide as Word's rather than as wide as the window.
-        sb.Append($".doc{{box-sizing:border-box;width:{Number(geometry.Width)}px;" +
+        sb.Append(".doc-reading-area{min-height:100%;background:#FFFFFF;overflow-wrap:break-word}");
+        // Give short documents a full sheet and let longer documents scroll continuously.
+        sb.Append($".doc{{box-sizing:border-box;width:{Number(geometry.Width)}px;min-height:{Number(geometry.Height)}px;" +
             $"padding:{Number(geometry.Top)}px {Number(geometry.Right)}px " +
             $"{Number(geometry.Bottom)}px {Number(geometry.Left)}px;" +
             "margin:0 auto;background:#FFFFFF;overflow-wrap:break-word}");
@@ -1042,9 +1137,9 @@ internal static class DocxToHtml
         "<script>" +
         $"var paper={{w:{Number(geometry.Width)}}};" +
         $"var officeNavTargets={JsonSerializer.Serialize(outline.Select(entry => entry.Target).ToArray())};" +
-        "function fitPage(){var doc=document.querySelector('.doc');if(!doc)return;" +
-        "var scale=(document.documentElement.clientWidth-8)/paper.w;" +
-        "doc.style.zoom=Math.min(1,scale);}" +
+        "var readingArea=document.querySelector('.doc-reading-area');" +
+        "var doc=readingArea.firstElementChild;" +
+        "function fitPage(){doc.style.zoom=Math.max(1,readingArea.clientWidth)/paper.w;}" +
         "function goTo(id){var el=document.getElementById(id);if(!el)return;" +
         "el.scrollIntoView({behavior:'smooth',block:'start'});}" +
         "document.addEventListener('click',function(e){" +
@@ -1061,9 +1156,72 @@ internal static class DocxToHtml
         "try{chrome.webview.postMessage(JSON.stringify({type:'office-position',index:active}))}catch(e){}}" +
         "window.addEventListener('scroll',function(){if(officeNavTicking)return;officeNavTicking=true;" +
         "requestAnimationFrame(updateOfficeNavigation);},{passive:true});" +
-        "window.addEventListener('resize',fitPage);fitPage();setTimeout(fitPage,0);" +
+        "new ResizeObserver(fitPage).observe(document.body);fitPage();" +
         "window.addEventListener('load',function(){fitPage();updateOfficeNavigation();});" +
-        "setTimeout(updateOfficeNavigation,0);</script>";
+        "setTimeout(updateOfficeNavigation,0);" + OverlayScrollScript + "</script>";
+
+    private const string OverlayScrollScript = """
+        (() => {
+          const bar = document.getElementById('ql-word-scrollbar');
+          const thumb = document.getElementById('ql-word-scroll-thumb');
+          const root = document.scrollingElement;
+          let grabOffset = 0;
+          let frame = 0;
+
+          function update() {
+            frame = 0;
+            const max = root.scrollHeight - root.clientHeight;
+            bar.hidden = max <= 0;
+            if (bar.hidden) return;
+            const trackHeight = bar.clientHeight;
+            const thumbHeight = Math.min(trackHeight, Math.max(24, trackHeight * root.clientHeight / root.scrollHeight));
+            thumb.style.height = thumbHeight + 'px';
+            thumb.style.transform = 'translateY(' + (trackHeight - thumbHeight) * root.scrollTop / max + 'px)';
+            bar.setAttribute('aria-valuemin', '0');
+            bar.setAttribute('aria-valuemax', String(max));
+            bar.setAttribute('aria-valuenow', String(Math.round(root.scrollTop)));
+          }
+
+          function scheduleUpdate() {
+            if (!frame) frame = requestAnimationFrame(update);
+          }
+
+          function scrollToPointer(event) {
+            const travel = bar.clientHeight - thumb.offsetHeight;
+            if (travel <= 0) return;
+            const position = event.clientY - bar.getBoundingClientRect().top - grabOffset;
+            const max = root.scrollHeight - root.clientHeight;
+            window.scrollTo({top: Math.max(0, Math.min(1, position / travel)) * max, behavior: 'instant'});
+          }
+
+          bar.addEventListener('pointerdown', event => {
+            if (event.button !== 0) return;
+            bar.focus({preventScroll: true});
+            grabOffset = event.target === thumb
+              ? event.clientY - thumb.getBoundingClientRect().top
+              : thumb.offsetHeight / 2;
+            bar.setPointerCapture(event.pointerId);
+            scrollToPointer(event);
+            event.preventDefault();
+          });
+          bar.addEventListener('pointermove', event => {
+            if (bar.hasPointerCapture(event.pointerId)) scrollToPointer(event);
+          });
+          bar.addEventListener('keydown', event => {
+            const scroll = root.scrollTop;
+            const page = root.clientHeight;
+            const positions = {ArrowUp: scroll - 40, ArrowDown: scroll + 40, PageUp: scroll - page,
+              PageDown: scroll + page, Home: 0, End: root.scrollHeight};
+            if (!Object.hasOwn(positions, event.key)) return;
+            window.scrollTo({top: positions[event.key], behavior: 'instant'});
+            event.preventDefault();
+          });
+          window.addEventListener('scroll', scheduleUpdate, {passive: true});
+          window.addEventListener('resize', scheduleUpdate);
+          new ResizeObserver(scheduleUpdate).observe(readingArea);
+          update();
+        })();
+        """;
 
     /// <summary>v5.7.0: the white sheet a page is drawn as, in CSS pixels.</summary>
     internal sealed record PageGeometry(double Width, double Height, double Top, double Right, double Bottom, double Left);

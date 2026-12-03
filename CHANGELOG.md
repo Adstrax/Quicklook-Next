@@ -7,6 +7,13 @@
 > - **3.x and earlier** get one line per release here (closely related releases share a line); their
 >   detailed notes are kept in [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md).
 
+## QuickLook-Next 7.2.3
+
+- **Word preview:** a docked, resizable table of contents opens alongside the document, follows the app backdrop, and highlights the current section.
+- **Reading area:** the default width follows the portrait A4 ratio. Word paragraph alignment, spacing, and indentation follow the document and its styles. The floating scrollbar leaves the full reading width available.
+- **First display:** Word loads offscreen and shows the document and navigation together, avoiding the black frame seen while opening a preview.
+
+
 ## QuickLook-Next 7.2.2
 
 - **Word preview:** the navigation sidebar includes nested headings from Word outline levels and inherited styles. Numbered headings retain their hierarchy, and TOC rows that link to the same heading share one sidebar entry.

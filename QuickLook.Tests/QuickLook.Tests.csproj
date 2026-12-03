@@ -71,9 +71,6 @@
         <Compile Include="..\QuickLook.Plugin\QuickLook.Plugin.PDFViewer\PdfPageDisplay.cs">
             <Link>PdfPageDisplay.cs</Link>
         </Compile>
-        <Compile Include="..\QuickLook.Plugin\QuickLook.Plugin.PDFViewer\PdfWindowSizing.cs">
-            <Link>PdfWindowSizing.cs</Link>
-        </Compile>
         <Compile Include="..\QuickLook.Plugin\QuickLook.Plugin.PDFViewer\PdfSharpTile.cs">
             <Link>PdfSharpTile.cs</Link>
         </Compile>

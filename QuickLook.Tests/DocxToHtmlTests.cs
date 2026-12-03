@@ -82,6 +82,51 @@ internal class DocxToHtmlTests : SettingsFixture
         }
     }
 
+    public void PaperUsesDocumentDimensionsOrDefaultsToA4()
+    {
+        foreach (var (name, section, dimensions) in new[]
+        {
+            ("A3", """<w:sectPr><w:pgSz w:w="16845" w:h="23805"/></w:sectPr>""",
+                "width:1123px;min-height:1587px;"),
+            ("A4 fallback", string.Empty, "width:794px;min-height:1123px;"),
+        })
+        {
+            var path = Path.Combine(Root, name + ".docx");
+            using (var archive = ZipFile.Open(path, ZipArchiveMode.Create))
+            {
+                Add(archive, "word/document.xml",
+                    $"""
+                    <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                      <w:body><w:p><w:r><w:t>Paper sample</w:t></w:r></w:p>{section}</w:body>
+                    </w:document>
+                    """);
+            }
+
+            var imageFolder = OfficeImageStore.CreateFolder();
+            try
+            {
+                var content = DocxToHtml.Convert(path, imageFolder, "test.local");
+                Assert.True(content.Html.Contains(".doc{box-sizing:border-box;" + dimensions,
+                    StringComparison.Ordinal), $"the preview uses the {name} paper dimensions");
+                Assert.True(content.Html.Contains(".doc-reading-area{min-height:100%;background:#FFFFFF",
+                    StringComparison.Ordinal) &&
+                    content.Html.Contains("Math.max(1,readingArea.clientWidth)/paper.w", StringComparison.Ordinal),
+                    "the paper fits the dedicated reading area and the white surface covers the entire pane");
+                Assert.True(content.Html.Contains("html::-webkit-scrollbar{display:none}", StringComparison.Ordinal) &&
+                    content.Html.Contains("#ql-word-scrollbar{position:fixed", StringComparison.Ordinal),
+                    "the document scrollbar overlays the reading area without reserving width");
+                Assert.True(content.Html.Contains("body:not(:has(> #ql-word-layout-ready)){visibility:hidden}",
+                    StringComparison.Ordinal) &&
+                    content.Html.Contains("</script><span id=\"ql-word-layout-ready\" hidden>", StringComparison.Ordinal),
+                    "the document becomes visible after its first layout script runs");
+            }
+            finally
+            {
+                OfficeImageStore.Cleanup(imageFolder);
+            }
+        }
+    }
+
     public void OutlineUsesWordLevelsAndLinksEachHeadingOnce()
     {
         var path = Path.Combine(Root, "outline.docx");
@@ -123,6 +168,49 @@ internal class DocxToHtmlTests : SettingsFixture
                 "the numbered heading receives a scroll target");
             Assert.True(content.Html.Contains("href=\"#nav-2\"", StringComparison.Ordinal),
                 "the table of contents links to the section");
+        }
+        finally
+        {
+            OfficeImageStore.Cleanup(imageFolder);
+        }
+    }
+
+    public void ParagraphLayoutCombinesDirectFormattingAndInheritedStyles()
+    {
+        var path = Path.Combine(Root, "paragraph-layout.docx");
+        using (var archive = ZipFile.Open(path, ZipArchiveMode.Create))
+        {
+            Add(archive, "word/document.xml",
+                """
+                <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                  <w:body>
+                    <w:p><w:pPr><w:pStyle w:val="Child"/><w:spacing w:after="0"/><w:ind w:firstLineChars="200" w:start="0"/></w:pPr><w:r><w:t>Styled paragraph</w:t></w:r></w:p>
+                    <w:p><w:r><w:t>Default paragraph</w:t></w:r></w:p>
+                  </w:body>
+                </w:document>
+                """);
+            Add(archive, "word/styles.xml",
+                """
+                <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                  <w:docDefaults><w:pPrDefault><w:pPr><w:spacing w:before="120"/></w:pPr></w:pPrDefault></w:docDefaults>
+                  <w:style w:type="paragraph" w:styleId="Normal" w:default="1"><w:pPr><w:jc w:val="left"/></w:pPr></w:style>
+                  <w:style w:type="paragraph" w:styleId="Child"><w:basedOn w:val="Base"/></w:style>
+                  <w:style w:type="paragraph" w:styleId="Base"><w:pPr><w:jc w:val="both"/><w:spacing w:after="160" w:line="360" w:lineRule="auto"/><w:ind w:left="480" w:right="200" w:hanging="120"/></w:pPr></w:style>
+                </w:styles>
+                """);
+        }
+
+        var imageFolder = OfficeImageStore.CreateFolder();
+        try
+        {
+            var content = DocxToHtml.Convert(path, imageFolder, "test.local");
+            Assert.True(content.Html.Contains(
+                "<p style=\"text-align:justify;margin-top:6pt;margin-bottom:0pt;line-height:1.5;" +
+                "margin-inline-start:0pt;margin-inline-end:10pt;text-indent:2em;\"><span>Styled paragraph</span></p>",
+                StringComparison.Ordinal), "direct formatting overrides inherited values while retaining other settings");
+            Assert.True(content.Html.Contains(
+                "<p style=\"text-align:left;margin-top:6pt;\"><span>Default paragraph</span></p>", StringComparison.Ordinal),
+                "unstyled paragraphs use the default style and document defaults");
         }
         finally
         {
