@@ -68,6 +68,13 @@ public static class ImageZoom
         return Math.Min(viewport.Width / content.Width, viewport.Height / content.Height);
     }
 
+    /// <summary>Enlarges small previews proportionally to fit a readable starting area.</summary>
+    public static Size EnlargeSmallPreview(Size content)
+    {
+        var scale = FitFactor(new Size(360, 240), content);
+        return scale > 1d ? new Size(content.Width * scale, content.Height * scale) : content;
+    }
+
     /// <summary>
     /// Whether an image is long enough that preserving its complete shape would make it
     /// impractically small. The threshold deliberately leaves ordinary panoramas and document

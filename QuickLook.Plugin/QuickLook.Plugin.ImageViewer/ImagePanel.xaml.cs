@@ -80,6 +80,7 @@ public partial class ImagePanel : UserControl, INotifyPropertyChanged, IDisposab
     private bool _applyingSourceSize;
     private bool _quiesced;
     private bool _useLongImageScrolling;
+    private bool _fitViewportUpdatePending;
 
     /// <summary>
     /// v5.6.6: waits for the zoom to settle before asking for more detail, so a flick of the wheel
@@ -174,7 +175,22 @@ public partial class ImagePanel : UserControl, INotifyPropertyChanged, IDisposab
         viewPanel.MouseLeftButtonDown += ViewPanel_MouseLeftButtonDown;
         viewPanel.MouseMove += ViewPanel_MouseMove;
         viewPanel.MouseDoubleClick += ViewPanel_MouseDoubleClick;
-        viewPanel.ScrollChanged += (_, _) => ViewChanged?.Invoke(this, EventArgs.Empty);
+        viewPanel.ScrollChanged += (_, e) =>
+        {
+            if (UseLongImageScrolling && ZoomToFit && !_fitViewportUpdatePending &&
+                (e.ViewportWidthChange != 0 || e.ViewportHeightChange != 0))
+            {
+                _fitViewportUpdatePending = true;
+                Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    _fitViewportUpdatePending = false;
+                    if (IsLoaded && !_quiesced && ZoomToFit)
+                        DoZoomToFit();
+                }), DispatcherPriority.Loaded);
+            }
+
+            ViewChanged?.Invoke(this, EventArgs.Empty);
+        };
 
         viewPanel.ManipulationInertiaStarting += ViewPanel_ManipulationInertiaStarting;
         viewPanel.ManipulationStarting += ViewPanel_ManipulationStarting;
@@ -997,12 +1013,14 @@ public partial class ImagePanel : UserControl, INotifyPropertyChanged, IDisposab
         // already sits near 1:1 barely moved. That is why zooming felt different from picture to
         // picture. A notch now steps towards a landmark and lands on it only when it was heading
         // there anyway, which keeps 100% and "exactly fit" reachable without the jump.
-        factor = ImageZoom.LandOnLandmark(ZoomFactor, factor, ZoomToFitFactor);
+        if (!isToFit)
+        {
+            factor = ImageZoom.LandOnLandmark(ZoomFactor, factor, ZoomToFitFactor);
 
-        // v6.1.0: the bitmap now keeps its own coordinate space, so "100%" is the file's 1:1
-        // size translated into this bitmap's zoom: source size / file size.
-        var oneToOne = DecodeScale > 0 ? 1d / DecodeScale : 1d;
-        factor = ImageZoom.LandOnLandmark(ZoomFactor, factor, oneToOne);
+            // Translate 100% in the original file into the decoded bitmap's coordinate space.
+            var oneToOne = DecodeScale > 0 ? 1d / DecodeScale : 1d;
+            factor = ImageZoom.LandOnLandmark(ZoomFactor, factor, oneToOne);
+        }
 
         factor = ImageZoom.LimitZoom(
             factor, MinZoomFactor, EffectiveMaxZoomFactor, ZoomToFitFactor);
@@ -1021,13 +1039,8 @@ public partial class ImagePanel : UserControl, INotifyPropertyChanged, IDisposab
             ((Storyboard)zoomLevelInfo.FindResource("StoryboardShowZoomLevelInfo")).Begin();
 
         var sourceSize = new Size(viewPanelImage.Source.Width, viewPanelImage.Source.Height);
-        var longImage = UseLongImageScrolling && ImageZoom.IsLongImage(sourceSize);
         var position = ZoomToFit
-            ? longImage
-                ? sourceSize.Height > sourceSize.Width
-                    ? new Point(sourceSize.Width / 2, 0)
-                    : new Point(0, sourceSize.Height / 2)
-                : new Point(sourceSize.Width / 2, sourceSize.Height / 2)
+            ? new Point(sourceSize.Width / 2, sourceSize.Height / 2)
             : Mouse.GetPosition(viewPanelImage);
 
         viewPanelImage.LayoutTransform = new ScaleTransform(factor, factor);
@@ -1039,18 +1052,12 @@ public partial class ImagePanel : UserControl, INotifyPropertyChanged, IDisposab
         viewPanel.ScrollToVerticalOffset(0);
         UpdateLayout();
 
-        var offset = viewPanelImage.TranslatePoint(position, viewPanel) - Mouse.GetPosition(viewPanel);
+        var offset = ZoomToFit && UseLongImageScrolling && ImageZoom.IsLongImage(sourceSize)
+            ? new Vector(viewPanel.ScrollableWidth / 2, viewPanel.ScrollableHeight / 2)
+            : viewPanelImage.TranslatePoint(position, viewPanel) - Mouse.GetPosition(viewPanel);
         viewPanel.ScrollToHorizontalOffset(offset.X);
         viewPanel.ScrollToVerticalOffset(offset.Y);
         UpdateLayout();
-
-        // Fit is also the reset gesture for a long image: always return to its beginning instead
-        // of opening halfway through it because the centre of the source anchored to the pointer.
-        if (ZoomToFit && longImage)
-        {
-            viewPanel.ScrollToHorizontalOffset(0);
-            viewPanel.ScrollToVerticalOffset(0);
-        }
 
         ViewChanged?.Invoke(this, EventArgs.Empty);
 

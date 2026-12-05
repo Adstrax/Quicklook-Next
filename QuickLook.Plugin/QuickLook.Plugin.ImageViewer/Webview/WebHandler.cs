@@ -92,7 +92,10 @@ internal static class WebHandler
                 if (ImageZoom.IsLongImage(sizeSvg))
                     context.SetPreferredLongImageSizeFit(sizeSvg, 0.8d);
                 else
-                    context.SetPreferredSizeFit(sizeSvg, 0.8d);
+                {
+                    context.FitMinimumWindowToContent = ext == ".svg";
+                    context.SetPreferredSizeFit(ext == ".svg" ? ImageZoom.EnlargeSmallPreview(sizeSvg) : sizeSvg, 0.8d);
+                }
             }
             else
                 context.PreferredSize = new Size(800, 600);

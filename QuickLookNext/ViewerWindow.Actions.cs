@@ -170,7 +170,7 @@ public partial class ViewerWindow
             return;
 
         var timing = Stopwatch.StartNew();
-        size = new Size(Math.Max(MinWidth, size.Width), Math.Max(MinHeight, size.Height));
+        size = ApplyPreviewMinimumSize(size);
 
         // v1.2.36: the first real preview after the off-screen warm-up must
         // still use new-window centering (the warm-up rect is off-screen and
@@ -283,11 +283,10 @@ public partial class ViewerWindow
         // v5.5.0: the layout rule moved to Helpers/WindowPlacement (pure, unit tested) - the
         // window keeps the DIP size and only takes the location from it.
         var scale = DisplayDeviceHelper.GetScaleFactorFromWindow(this);
-        var location = WindowPlacement.PlaceNearExisting(
-            this.GetWindowRectInPixel(),
-            size,
-            scale,
-            WindowHelper.GetDesktopRectFromWindowInPixel(this));
+        var desktop = WindowHelper.GetDesktopRectFromWindowInPixel(this);
+        var location = ContextObject.CenterPreviewOnMonitor
+            ? WindowPlacement.CenterOnMonitor(size, scale, desktop)
+            : WindowPlacement.PlaceNearExisting(this.GetWindowRectInPixel(), size, scale, desktop);
 
         // Return absolute location and relative size
         return new Rect(location, size);
@@ -297,11 +296,7 @@ public partial class ViewerWindow
     {
         var desktopRect = WindowHelper.GetCurrentDesktopRectInPixel();
         var scale = DisplayDeviceHelper.GetCurrentScaleFactor();
-        var pxSize = new Size(scale.Horizontal * size.Width, scale.Vertical * size.Height);
-
-        var pxLocation = new Point(
-            desktopRect.X + (desktopRect.Width - pxSize.Width) / 2,
-            desktopRect.Y + (desktopRect.Height - pxSize.Height) / 2);
+        var pxLocation = WindowPlacement.CenterOnMonitor(size, scale, desktopRect);
 
         // Return absolute location and relative size
         return new Rect(pxLocation, size);
@@ -337,13 +332,6 @@ public partial class ViewerWindow
 
         if (IsSamePlacement(newRect))
             return;
-
-        // v5.0.4: this resize comes from the plugin (PDF asks for the measured page size),
-        // not from the user. Without the flag the SizeChanged handler would store it as the
-        // user's custom size, so every later preview would come up at whatever size the last
-        // document happened to need.
-        if (Math.Abs(newRect.Width - Width) > 0.5 || Math.Abs(newRect.Height - Height) > 0.5)
-            _ignoreNextWindowSizeChange = true;
 
         this.MoveWindow(newRect.Left, newRect.Top, newRect.Width, newRect.Height);
     }
@@ -441,13 +429,11 @@ public partial class ViewerWindow
         ContextObject.RefitToHostDesktop();
 
         var size = PreviewWindowSizing.ClampToDesktop(ComputeWindowSize(clampToDesktop: true), desktop);
+        if (ContextObject.FitMinimumWindowToContent)
+            size = ApplyPreviewMinimumSize(size);
 
         if (Math.Abs(size.Width - Width) <= 0.5d && Math.Abs(size.Height - Height) <= 0.5d)
             return;
-
-        // Same rule as ApplyResizeRequest: this is the host correcting itself,
-        // not the user choosing a size, so it must not be remembered as one.
-        _ignoreNextWindowSizeChange = true;
 
         var newRect = ResizeAndCentreExistingWindow(size);
 
@@ -683,8 +669,6 @@ public partial class ViewerWindow
         ContextObject.IsBusy = true;
 
         var newSize = ComputeWindowSize(clampToDesktop: true);
-        if (_customWindowSize == Size.Empty)
-            _ignoreNextWindowSizeChange = true;
 
         // v1.2.14: when switching to an image, keep the window (and the old
         // image) at its current size until the new first frame is decoded -
@@ -778,6 +762,21 @@ public partial class ViewerWindow
                 exceptionHandler(path, ExceptionDispatchInfo.Capture(e));
             }
         }, DispatcherPriority.Input);
+    }
+
+    private Size ApplyPreviewMinimumSize(Size size)
+    {
+        var minWidth = _defaultMinimumSize.Width;
+        var minHeight = _defaultMinimumSize.Height;
+        if (ContextObject.FitMinimumWindowToContent)
+        {
+            minWidth = Math.Min(minWidth, size.Width);
+            minHeight = Math.Min(minHeight, size.Height);
+        }
+
+        MinWidth = minWidth;
+        MinHeight = minHeight;
+        return new Size(Math.Max(minWidth, size.Width), Math.Max(minHeight, size.Height));
     }
 
     private Size ComputeWindowSize(bool clampToDesktop = false)
@@ -887,16 +886,13 @@ public partial class ViewerWindow
 
     /// <summary>
     /// v5.0.4: drops the remembered custom size and goes back to the size the current plugin
-    /// asks for (the More menu's "Reset window size" entry). The programmatic resize is
-    /// flagged so it does not become the user's new custom size.
+    /// asks for (the More menu's "Reset window size" entry).
     /// </summary>
     private void ResetWindowSize()
     {
         _customWindowSize = Size.Empty;
 
         var target = ComputeWindowSize(clampToDesktop: true);
-        if (Math.Abs(target.Width - Width) > 0.5 || Math.Abs(target.Height - Height) > 0.5)
-            _ignoreNextWindowSizeChange = true;
 
         PositionWindow(target);
     }

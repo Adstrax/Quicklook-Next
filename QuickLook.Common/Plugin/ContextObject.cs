@@ -139,6 +139,10 @@ public class ContextObject : INotifyPropertyChanged
     /// </summary>
     public Size PreferredSize { get; set; } = new Size { Width = 800, Height = 600 };
 
+    /// <summary>Allows the host minimum to shrink to the preview's preferred dimensions.</summary>
+    public bool FitMinimumWindowToContent { get; set; }
+    public bool CenterPreviewOnMonitor { get; set; }
+
     /// <summary>
     /// Set whether user are allowed to resize the viewer window.
     /// </summary>
@@ -392,6 +396,8 @@ public class ContextObject : INotifyPropertyChanged
         // set to False to prevent showing loading icon
         IsBusy = false;
         PreferredSize = new Size();
+        FitMinimumWindowToContent = false;
+        CenterPreviewOnMonitor = false;
         // v5.2.0: the next preview asks for its own size - never re-fit the previous plugin's.
         _fitContent = new Size();
         _fitRatio = 0d;

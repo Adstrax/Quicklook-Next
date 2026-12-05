@@ -272,6 +272,7 @@ public sealed partial class Plugin : IViewer, IMoreMenu, IPreviewQuiesce
 
     public void Prepare(string path, ContextObject context)
     {
+        context.CenterPreviewOnMonitor = true;
         if (WebHandler.TryPrepare(path, context, out _metaWeb))
             return;
 
@@ -293,7 +294,10 @@ public sealed partial class Plugin : IViewer, IMoreMenu, IPreviewQuiesce
             if (ImageZoom.IsLongImage(size))
                 context.SetPreferredLongImageSizeFit(size, 0.8d);
             else
-                context.SetPreferredSizeFit(size, 0.8d);
+            {
+                context.FitMinimumWindowToContent = true;
+                context.SetPreferredSizeFit(ImageZoom.EnlargeSmallPreview(size), 0.8d);
+            }
         }
         else
             context.PreferredSize = new Size(800, 600);

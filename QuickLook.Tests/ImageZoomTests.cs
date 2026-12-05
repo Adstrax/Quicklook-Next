@@ -16,6 +16,7 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 using QuickLook.Common.Helpers;
+using System.Windows;
 using System;
 
 namespace QuickLook.Tests;
@@ -27,6 +28,16 @@ namespace QuickLook.Tests;
 /// </summary>
 internal class ImageZoomTests
 {
+    public void SmallImagesHaveAReadablePreviewAndKeepTheirAspectRatio()
+    {
+        Assert.Equal(new Size(360, 240), ImageZoom.EnlargeSmallPreview(new Size(150, 100)),
+            "a small landscape image opens larger");
+        Assert.Equal(new Size(180, 240), ImageZoom.EnlargeSmallPreview(new Size(75, 100)),
+            "the equivalent portrait preview stays portrait");
+        Assert.Equal(new Size(280, 616), ImageZoom.EnlargeSmallPreview(new Size(280, 616)),
+            "a larger narrow image keeps its fitted dimensions");
+    }
+
     public void AStepIsTheSameRatioWhereverItStarts()
     {
         Assert.True(Math.Abs(ImageZoom.Step(1d, 1) - 1.1d) < 0.0001, "one notch from 100%");

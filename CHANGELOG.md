@@ -7,6 +7,13 @@
 > - **3.x and earlier** get one line per release here (closely related releases share a line); their
 >   detailed notes are kept in [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md).
 
+## QuickLook-Next 7.2.4
+
+- **Image framing:** standard-aspect images keep their proportions and fill a window sized to the image. Small images open at a more readable scale.
+- **Image switching:** the incoming image fits the final viewport, and the window re-centers on its current display. Only manual resizing sets a custom window size.
+- **Long images:** vertical and horizontal images open at the center of their scrollable range.
+
+
 ## QuickLook-Next 7.2.3
 
 - **Word preview:** a docked, resizable table of contents opens alongside the document, follows the app backdrop, and highlights the current section.

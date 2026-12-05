@@ -49,7 +49,8 @@ public partial class ViewerWindow : Window
     private const double AcrylicTintOpacity = 0.3d;
 
     private Size _customWindowSize = Size.Empty;
-    private bool _ignoreNextWindowSizeChange;
+    private readonly Size _defaultMinimumSize;
+    private bool _userResizing;
     private string _path = string.Empty;
     private readonly PreviewShowGate _showGate = new();
     private readonly PreviewQuiesceGate _quiesceGate = new();
@@ -122,6 +123,7 @@ public partial class ViewerWindow : Window
         App.RecordStartupPhase("viewer-ctor-context");
 
         InitializeComponent();
+        _defaultMinimumSize = new Size(MinWidth, MinHeight);
         App.RecordStartupPhase("viewer-ctor-xaml");
 
         _busyIndicatorDelayTimer = new DispatcherTimer(
@@ -143,13 +145,8 @@ public partial class ViewerWindow : Window
 
         FontFamily = new FontFamily(TranslationHelper.Get("UI_FontFamily", failsafe: "Segoe UI"));
 
-        SizeChanged += SaveWindowSizeOnSizeChanged;
-
-        StateChanged += (_, _) =>
-        {
-            _ignoreNextWindowSizeChange = true;
-            ApplyLayeredWindowRegion();
-        };
+        SizeChanged += (_, _) => ApplyLayeredWindowRegion();
+        StateChanged += (_, _) => ApplyLayeredWindowRegion();
 
         windowFrameContainer.PreviewMouseMove += ShowWindowCaptionContainer;
 
@@ -298,9 +295,6 @@ public partial class ViewerWindow : Window
             return;
 
         _warmShown = true;
-        // The warm-up Show fires SizeChanged; do not persist that default
-        // size as the user's custom window size.
-        _ignoreNextWindowSizeChange = true;
 
         var restoreActivated = ShowActivated;
         ShowActivated = false;
@@ -427,6 +421,16 @@ public partial class ViewerWindow : Window
     private nint WindowProcedure(nint hwnd, int message, nint wParam, nint lParam, ref bool handled)
     {
         const int WM_DISPLAYCHANGE = 0x007E;
+        const int WM_SIZING = 0x0214;
+        const int WM_EXITSIZEMOVE = 0x0232;
+        if (message == WM_SIZING)
+            _userResizing = true;
+        else if (message == WM_EXITSIZEMOVE && _userResizing)
+        {
+            _userResizing = false;
+            _customWindowSize = new Size(ActualWidth, ActualHeight);
+        }
+
         if (message != WM_DISPLAYCHANGE)
             return IntPtr.Zero;
 
@@ -711,24 +715,6 @@ public partial class ViewerWindow : Window
     /// true) with a low-level mouse hook re-delivering wheel input.
     /// </summary>
     internal static bool ShouldUseLayeredAcrylic() => false;
-
-    private void SaveWindowSizeOnSizeChanged(object sender, SizeChangedEventArgs e)
-    {
-        ApplyLayeredWindowRegion();
-
-        // first shown?
-        if (e.PreviousSize == new Size(0, 0))
-            return;
-        // resize when switching preview?
-        if (_ignoreNextWindowSizeChange)
-        {
-            _ignoreNextWindowSizeChange = false;
-            return;
-        }
-
-        // by user?
-        _customWindowSize = new Size(Width, Height);
-    }
 
     /// <summary>
     /// v1.3.2: keeps the rounded window region in sync with the window size

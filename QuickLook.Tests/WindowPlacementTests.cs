@@ -36,6 +36,17 @@ internal class WindowPlacementTests
 
     private static readonly DisplayDeviceHelper.ScaleFactor FourK250 = new() { Horizontal = 2.5f, Vertical = 2.5f };
 
+    public void DifferentImageSizesKeepTheSameCenterOnAnOffsetDisplay()
+    {
+        var monitor = new Rect(-3840, 80, 3840, 2080);
+        Assert.Equal(new Point(-2370, 820),
+            WindowPlacement.CenterOnMonitor(new Size(360, 240), FourK250, monitor),
+            "the small image is centered in the monitor work area");
+        Assert.Equal(new Point(-2920, 370),
+            WindowPlacement.CenterOnMonitor(new Size(800, 600), FourK250, monitor),
+            "the larger image keeps the same center after a switch");
+    }
+
     public void AWindowInTheLeftThirdKeepsItsLeftEdge()
     {
         var monitor = new Rect(0, 0, 1920, 1080);
