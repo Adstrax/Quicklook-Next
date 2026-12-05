@@ -45,8 +45,6 @@ $sharedRuntime = @(
     'MiniExcel.dll',
     'System.ComponentModel.Composition.dll',
     'ICSharpCode.SharpZipLib.dll',
-    'Microsoft.Extensions.Logging.Abstractions.dll',
-    'Microsoft.Extensions.DependencyInjection.Abstractions.dll',
     'UnblockZoneIdentifier.dll'
 )
 
