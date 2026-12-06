@@ -42,7 +42,7 @@ using Encoding = System.Text.Encoding;
 
 namespace QuickLook.Plugin.TextViewer;
 
-public partial class TextViewerPanel : TextEditor, IDisposable
+public partial class TextViewerPanel : TextEditor, IDisposable, QuickLook.Common.Plugin.IFullBleedEmbeddedPreview
 {
     private bool _disposed;
     // v3.30.0: idempotency guards for re-applying the view when the lazy

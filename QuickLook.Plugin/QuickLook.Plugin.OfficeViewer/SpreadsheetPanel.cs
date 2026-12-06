@@ -40,7 +40,7 @@ namespace QuickLook.Plugin.OfficeViewer;
 /// each worksheet's dimension), so no cell has to be parsed to know what is there.</description></item>
 /// </list>
 /// </summary>
-public sealed class SpreadsheetPanel : OfficePanelBase
+public sealed class SpreadsheetPanel : OfficePanelBase, QuickLook.Common.Plugin.IFullBleedEmbeddedPreview
 {
     private const int WindowRows = 300;
     private const int MaxColumns = 50;
@@ -1955,18 +1955,23 @@ public sealed class SpreadsheetPanel : OfficePanelBase
             if (scheme is null)
                 return [];
 
-            var colors = new List<string>(12);
-            foreach (var slot in scheme.Elements())
+            // SpreadsheetML theme indices use light/dark pairs before accent colours.
+            string[] slots = ["lt1", "dk1", "lt2", "dk2", "accent1", "accent2", "accent3",
+                "accent4", "accent5", "accent6", "hlink", "folHlink"];
+            var colors = new List<string>(slots.Length);
+            foreach (var name in slots)
             {
-                var color = slot.Descendants().FirstOrDefault(element =>
+                var slot = scheme.Element(scheme.Name.Namespace + name);
+                var color = slot?.Elements().FirstOrDefault(element =>
                     element.Name.LocalName is "srgbClr" or "sysClr");
-                var value = (string)color?.Attribute("val") ??
-                            (string)color?.Attribute("lastClr");
+                var value = color?.Name.LocalName == "sysClr"
+                    ? (string)color.Attribute("lastClr")
+                    : (string)color?.Attribute("val");
                 colors.Add(
                     value is { Length: 6 } &&
                     Regex.IsMatch(value, "^[0-9A-Fa-f]{6}$")
                         ? "#" + value.ToUpperInvariant()
-                        : "#000000");
+                        : null);
             }
 
             return colors;

@@ -7,6 +7,11 @@
 > - **3.x and earlier** get one line per release here (closely related releases share a line); their
 >   detailed notes are kept in [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md).
 
+## QuickLook-Next 7.2.6
+
+- **Archive preview:** aligned the search and information bars, moved the search buttons to the right edge, and removed the outer gap around supported embedded previews such as Word.
+- **Spreadsheet preview:** corrected how Excel theme colors are resolved, fixing cells that incorrectly appeared black.
+
 ## QuickLook-Next 7.2.5
 
 - **Video preview:** the playback bar shows elapsed time and total duration together, for example "00:00/12:00".

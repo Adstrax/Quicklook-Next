@@ -13,6 +13,13 @@
             <local:SizePrettyPrintConverter x:Key="SizePrettyPrintConverter" />
             <local:FileExtToIconConverter x:Key="FileExtToIconConverter" />
 
+            <Style x:Key="ArchiveFooterStyle" TargetType="{x:Type Border}">
+                <Setter Property="Height" Value="30" />
+                <Setter Property="Padding" Value="10,0" />
+                <Setter Property="BorderBrush" Value="#26FFFFFF" />
+                <Setter Property="BorderThickness" Value="0,1,0,0" />
+            </Style>
+
             <Style x:Key="ArchiveSearchButtonStyle" TargetType="{x:Type Button}">
                 <Setter Property="Width" Value="26" />
                 <Setter Property="Height" Value="26" />
@@ -210,13 +217,7 @@
                 <ColumnDefinition x:Name="previewColumn" Width="0.72*" />
             </Grid.ColumnDefinitions>
 
-            <Border Grid.Column="0"
-                    Margin="0,0,0,2"
-                    Padding="8,6,6,6"
-                    Background="#16FFFFFF"
-                    BorderBrush="#33FFFFFF"
-                    BorderThickness="1"
-                    CornerRadius="7">
+            <Border Grid.Column="0">
                 <Grid>
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto" />
@@ -225,14 +226,14 @@
                     </Grid.RowDefinitions>
 
                     <TextBlock x:Name="archiveNameText"
-                               Margin="4,1,4,6"
+                               Margin="12,7,10,6"
                                FontSize="13"
                                FontWeight="SemiBold"
                                TextTrimming="CharacterEllipsis" />
 
                     <TreeView x:Name="treeView"
                               Grid.Row="1"
-                              Margin="0,0,0,8"
+                              Margin="8,0,6,8"
                               Background="Transparent"
                               BorderThickness="0"
                               ItemContainerStyle="{StaticResource ArchiveTreeItemStyle}"
@@ -244,59 +245,68 @@
                               PreviewKeyDown="TreeView_PreviewKeyDown" />
 
                     <Grid x:Name="archiveSearchPanel"
-                          Grid.Row="2"
-                          Margin="2,4,2,0">
+                          Grid.Row="2">
                         <Grid.RowDefinitions>
                             <RowDefinition Height="Auto" />
                             <RowDefinition Height="Auto" />
                         </Grid.RowDefinitions>
                         <TextBlock x:Name="archiveSearchStatus"
-                                   Margin="2,0,2,5"
+                                   Margin="12,4,8,5"
                                    AutomationProperties.LiveSetting="Polite"
                                    Foreground="#CCFFFFFF"
                                    TextTrimming="CharacterEllipsis"
                                    Visibility="Collapsed" />
-                        <Grid Grid.Row="1">
-                            <TextBox x:Name="archiveSearchBox"
-                                     Height="30"
-                                     MaxLength="200"
-                                     Padding="7,3,88,3"
-                                     VerticalContentAlignment="Center"
-                                     Background="#16FFFFFF"
-                                     BorderBrush="#99FFFFFF"
-                                     BorderThickness="1"
-                                     CaretBrush="White"
-                                     Foreground="White"
-                                     PreviewKeyDown="ArchiveSearchBox_PreviewKeyDown"
-                                     TextChanged="ArchiveSearchBox_TextChanged" />
-                            <TextBlock x:Name="archiveSearchHint"
-                                       Margin="9,0,88,0"
-                                       VerticalAlignment="Center"
-                                       Foreground="White"
-                                       IsHitTestVisible="False"
-                                       Opacity="0.75"
-                                       Text="Search files or paths" />
-                            <StackPanel HorizontalAlignment="Right"
-                                        VerticalAlignment="Center"
-                                        Orientation="Horizontal">
-                                <Button x:Name="archivePreviousButton"
-                                        Style="{StaticResource ArchiveSearchButtonStyle}"
-                                        Click="ArchivePreviousButton_Click"
-                                        Content="↑"
-                                        IsEnabled="False" />
-                                <Button x:Name="archiveNextButton"
-                                        Style="{StaticResource ArchiveSearchButtonStyle}"
-                                        Click="ArchiveNextButton_Click"
-                                        Content="↓"
-                                        IsEnabled="False" />
-                                <Button x:Name="archiveClearButton"
-                                        Style="{StaticResource ArchiveSearchButtonStyle}"
-                                        Margin="2,0,2,0"
-                                        Click="ArchiveClearButton_Click"
-                                        Content="×"
-                                        IsEnabled="False" />
-                            </StackPanel>
-                        </Grid>
+                        <Border Grid.Row="1"
+                                Padding="10,0,0,0"
+                                Style="{StaticResource ArchiveFooterStyle}">
+                            <Grid>
+                                <TextBox x:Name="archiveSearchBox"
+                                         MaxLength="200"
+                                         Padding="7,3,88,3"
+                                         VerticalContentAlignment="Center"
+                                         Background="Transparent"
+                                         CaretBrush="White"
+                                         Foreground="White"
+                                         PreviewKeyDown="ArchiveSearchBox_PreviewKeyDown"
+                                         TextChanged="ArchiveSearchBox_TextChanged">
+                                    <TextBox.Template>
+                                        <ControlTemplate TargetType="{x:Type TextBox}">
+                                            <Border Background="{TemplateBinding Background}"
+                                                    Padding="{TemplateBinding Padding}">
+                                                <ScrollViewer x:Name="PART_ContentHost"
+                                                              VerticalAlignment="{TemplateBinding VerticalContentAlignment}" />
+                                            </Border>
+                                        </ControlTemplate>
+                                    </TextBox.Template>
+                                </TextBox>
+                                <TextBlock x:Name="archiveSearchHint"
+                                           Margin="7,0,88,0"
+                                           VerticalAlignment="Center"
+                                           Foreground="White"
+                                           IsHitTestVisible="False"
+                                           Opacity="0.75"
+                                           Text="Search files or paths" />
+                                <StackPanel HorizontalAlignment="Right"
+                                            VerticalAlignment="Center"
+                                            Orientation="Horizontal">
+                                    <Button x:Name="archivePreviousButton"
+                                            Style="{StaticResource ArchiveSearchButtonStyle}"
+                                            Click="ArchivePreviousButton_Click"
+                                            Content="↑"
+                                            IsEnabled="False" />
+                                    <Button x:Name="archiveNextButton"
+                                            Style="{StaticResource ArchiveSearchButtonStyle}"
+                                            Click="ArchiveNextButton_Click"
+                                            Content="↓"
+                                            IsEnabled="False" />
+                                    <Button x:Name="archiveClearButton"
+                                            Style="{StaticResource ArchiveSearchButtonStyle}"
+                                            Click="ArchiveClearButton_Click"
+                                            Content="×"
+                                            IsEnabled="False" />
+                                </StackPanel>
+                            </Grid>
+                        </Border>
                     </Grid>
                 </Grid>
             </Border>
@@ -323,11 +333,7 @@
             </GridSplitter>
 
             <Border Grid.Column="2"
-                    Margin="0,0,0,2"
-                    Background="#0DFFFFFF"
-                    BorderBrush="#33FFFFFF"
-                    BorderThickness="1"
-                    CornerRadius="7">
+                    Background="Transparent">
                 <Grid>
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto" />
@@ -374,11 +380,8 @@
                         </Grid>
                     </Grid>
 
-                    <Border Grid.Row="2"
-                            Padding="10,0"
-                            BorderBrush="#26FFFFFF"
-                            BorderThickness="0,1,0,0">
-                        <Grid Height="29">
+                    <Border Grid.Row="2" Style="{StaticResource ArchiveFooterStyle}">
+                        <Grid>
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="2*" />
                                 <ColumnDefinition Width="2*" />

@@ -93,7 +93,7 @@ internal class SpreadsheetFailureTests : SettingsFixture
         Assert.True(content.Html.Contains("color:#C00000", StringComparison.Ordinal),
             "font colours are preserved");
         Assert.True(content.Html.Contains("background:#FFF2CC", StringComparison.Ordinal),
-            "solid cell fills are preserved");
+            "spreadsheet theme index zero resolves to Light 1 even when Dark 1 is listed first");
         Assert.True(content.Html.Contains("border-left:1px solid #FF0000", StringComparison.Ordinal),
             "cell borders are preserved");
         Assert.True(content.Html.Contains("vertical-align:middle", StringComparison.Ordinal),
@@ -418,7 +418,7 @@ internal class SpreadsheetFailureTests : SettingsFixture
               <fills count="3">
                 <fill><patternFill patternType="none"/></fill>
                 <fill><patternFill patternType="gray125"/></fill>
-                <fill><patternFill patternType="solid"><fgColor rgb="FFFFF2CC"/></patternFill></fill>
+                <fill><patternFill patternType="solid"><fgColor theme="0"/></patternFill></fill>
               </fills>
               <borders count="2">
                 <border/>
@@ -445,6 +445,17 @@ internal class SpreadsheetFailureTests : SettingsFixture
               </cellXfs>
               <cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>
             </styleSheet>
+            """);
+        Add(
+            archive,
+            "xl/theme/theme1.xml",
+            """
+            <a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+              <a:themeElements><a:clrScheme name="Test">
+                <a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1>
+                <a:lt1><a:sysClr val="window" lastClr="FFF2CC"/></a:lt1>
+              </a:clrScheme></a:themeElements>
+            </a:theme>
             """);
         Add(
             archive,

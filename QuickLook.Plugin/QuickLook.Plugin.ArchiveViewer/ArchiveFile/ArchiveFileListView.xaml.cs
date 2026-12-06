@@ -8,6 +8,7 @@
 // (at your option) any later version.
 
 using QuickLook.Common.Helpers;
+using QuickLook.Common.Plugin;
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -144,12 +145,13 @@ public partial class ArchiveFileListView : UserControl, IDisposable
 
         previewTitleText.Text = title ?? string.Empty;
         previewTitleText.ToolTip = title;
-        previewContent.Content = content;
+        SetPreviewContent(content);
         previewStatusPanel.Visibility = Visibility.Collapsed;
     }
 
     public void SetPreviewContent(object content)
     {
+        previewContent.Margin = new Thickness(content is IFullBleedEmbeddedPreview ? 0 : 8);
         previewContent.Content = content;
     }
 

@@ -15,7 +15,7 @@ namespace QuickLook.Plugin.OfficeViewer;
 /// way around it; a rail row is an anchor and scrolling is what getting there takes, which is what the base
 /// class already does with a navigation target.
 /// </summary>
-public sealed class DocumentPanel : OfficePanelBase
+public sealed class DocumentPanel : OfficePanelBase, QuickLook.Common.Plugin.IFullBleedEmbeddedPreview
 {
     public DocumentPanel(string path) : base(dockNavigation: true)
     {
