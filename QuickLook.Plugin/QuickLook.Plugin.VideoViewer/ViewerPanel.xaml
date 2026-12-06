@@ -1,4 +1,4 @@
-﻿<UserControl x:Class="QuickLook.Plugin.VideoViewer.ViewerPanel"
+<UserControl x:Class="QuickLook.Plugin.VideoViewer.ViewerPanel"
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
@@ -236,9 +236,17 @@
                         Width="NaN"
                         MinWidth="37"
                         DockPanel.Dock="Right"
-                        Style="{StaticResource ControlButtonStyle}"
                         Tag="Time"
                         ToolTip="Time Elapsed/Remaining">
+                    <Button.Style>
+                        <Style BasedOn="{StaticResource ControlButtonStyle}" TargetType="Button">
+                            <Style.Triggers>
+                                <DataTrigger Binding="{Binding HasVideo, ElementName=viewerPanel}" Value="True">
+                                    <Setter Property="Visibility" Value="Collapsed" />
+                                </DataTrigger>
+                            </Style.Triggers>
+                        </Style>
+                    </Button.Style>
                     <TextBlock VerticalAlignment="Center"
                                FontFamily="{Binding ElementName=viewerPanel, Path=FontFamily}"
                                FontSize="11"
@@ -257,6 +265,21 @@
                         </TextBlock.Style>
                     </TextBlock>
                 </Button>
+                <TextBlock DockPanel.Dock="Right"
+                           Visibility="{Binding HasVideo, ElementName=viewerPanel, Converter={StaticResource BooleanToVisibilityConverter}}"
+                           Margin="8,0"
+                           VerticalAlignment="Center"
+                           FontSize="11"
+                           Foreground="{DynamicResource CaptionButtonIconForeground}">
+                    <TextBlock.Text>
+                        <MultiBinding Mode="OneWay" StringFormat="{}{0}/{1}" FallbackValue="00:00/00:00">
+                            <Binding ElementName="mediaElement" Path="MediaPosition"
+                                     Converter="{StaticResource TimeTickToShortStringConverter}" />
+                            <Binding ElementName="mediaElement" Path="MediaDuration"
+                                     Converter="{StaticResource TimeTickToShortStringConverter}" />
+                        </MultiBinding>
+                    </TextBlock.Text>
+                </TextBlock>
                 <Slider x:Name="sliderProgress"
                         Delay="1"
                         LargeChange="1"

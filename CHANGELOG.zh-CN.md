@@ -2,6 +2,10 @@
 
 > QuickLookNext Changelog starting from version `4.0.0`.
 
+## QuickLook-Next 7.2.5
+
+- **视频预览**：控制栏同时显示已播放时长和总时长，例如 00:00/12:00。
+
 ## QuickLook-Next 7.2.4
 
 - **图片外框**：常规比例图片等比缩放并贴合外框，小图以更易查看的尺寸打开。

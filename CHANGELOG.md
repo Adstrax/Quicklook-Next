@@ -7,6 +7,10 @@
 > - **3.x and earlier** get one line per release here (closely related releases share a line); their
 >   detailed notes are kept in [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md).
 
+## QuickLook-Next 7.2.5
+
+- **Video preview:** the playback bar shows elapsed time and total duration together, for example "00:00/12:00".
+
 ## QuickLook-Next 7.2.4
 
 - **Image framing:** standard-aspect images keep their proportions and fill a window sized to the image. Small images open at a more readable scale.
