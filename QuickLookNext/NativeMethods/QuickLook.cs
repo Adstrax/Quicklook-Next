@@ -862,23 +862,21 @@ internal static class QuickLookNext
         if (candidates.Count < 2)
             return -1;
 
-        if (view.GetWindow(out var viewWindow) != S_OK || viewWindow == IntPtr.Zero)
-        {
-            report = "the view did not report its window";
-            return -1;
-        }
-
         var screenPositions = new List<(int Index, int X, int Y)>();
-        foreach (var index in candidates)
+        if (view.GetWindow(out var viewWindow) == S_OK && viewWindow != IntPtr.Zero)
         {
-            if (TryGetItemScreenPosition(folderView, index, viewWindow, out var x, out var y))
-                screenPositions.Add((index, x, y));
+            foreach (var index in candidates)
+            {
+                if (TryGetItemScreenPosition(folderView, index, viewWindow, out var x, out var y))
+                    screenPositions.Add((index, x, y));
+            }
         }
 
         // Details/list views do not implement GetSpacing. The exact cell test is therefore only a fast
         // path; when spacing is unavailable, the item's accessibility rectangle and the view's item
         // positions still identify the row or icon that was pressed.
-        if (folderView.GetSpacing(out var spacing) == S_OK && spacing.X > 0 && spacing.Y > 0)
+        if (screenPositions.Count == candidates.Count &&
+            folderView.GetSpacing(out var spacing) == S_OK && spacing.X > 0 && spacing.Y > 0)
         {
             var inside = -1;
             foreach (var position in screenPositions)
@@ -888,8 +886,8 @@ internal static class QuickLookNext
                 {
                     if (inside >= 0)
                     {
-                        report = "the mouse position falls inside more than one item cell";
-                        return -1;
+                        inside = -1;
+                        break;
                     }
 
                     inside = position.Index;
@@ -903,7 +901,7 @@ internal static class QuickLookNext
             }
         }
 
-        if (screenPositions.Count < 2)
+        if (screenPositions.Count < candidates.Count)
         {
             var accessibleItem = PickAccessibilityCandidate(names, hitName, uiaItemIndex);
             if (accessibleItem >= 0)
@@ -1083,8 +1081,20 @@ internal static class QuickLookNext
         // stripping the extension from both - is what makes this work for names that carry dots of their
         // own: a long name like "产品需求文档 v2.1 评审版 最终稿.png" is reported without its extension, and
         // stripping "the extension" from that report would cut it at the last dot and lose the match.
-        if (string.Equals(Path.GetFileNameWithoutExtension(itemName), hitName, StringComparison.OrdinalIgnoreCase))
+        var displayName = Path.GetFileNameWithoutExtension(itemName);
+        if (string.Equals(displayName, hitName, StringComparison.OrdinalIgnoreCase))
             return ItemNameMatch.DisplayName;
+
+        // Details rows can start with the same extensionless label for several files.
+        // Keep all of those candidates so the pressed row can resolve the collision.
+        if (displayName.Length > 0 && hitName.Length > displayName.Length + 1 &&
+            hitName.StartsWith(displayName, StringComparison.OrdinalIgnoreCase) &&
+            (hitName[displayName.Length] == '\t' ||
+             (char.IsWhiteSpace(hitName[displayName.Length]) &&
+              char.IsWhiteSpace(hitName[displayName.Length + 1]))))
+        {
+            return ItemNameMatch.RowPrefix;
+        }
 
         var label = TrimEllipsis(hitName);
         if (label.Length >= 8 && label.Length < itemName.Length &&

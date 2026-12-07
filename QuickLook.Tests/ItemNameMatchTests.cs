@@ -135,6 +135,20 @@ internal class ItemNameMatchTests
         Assert.Equal(1, Match.FindItemIndex(items, "附件1-4.zip"), "shown extensions still identify the ZIP");
     }
 
+    public void DetailsRowsWithHiddenExtensionsCanResolveSameNameFiles()
+    {
+        string[] items = ["paper.v2.docx", "paper.v2.pdf", "unrelated.txt"];
+        const string row = "paper.v2   2026-12-07   PDF Document";
+
+        Assert.Equal(-1, Match.FindItemIndex(items, row), "both files share the row label");
+        Assert.Equal(1, Match.PickAccessibilityCandidate(items, row, 1), "the pressed PDF row is accepted");
+        Assert.Equal(-1, Match.PickAccessibilityCandidate(items, row, 2), "an unrelated row is rejected");
+        Assert.Equal(1, Match.FindItemIndex(items, "paper.v2.pdf   2026-12-07   PDF Document"),
+            "the visible extension identifies the PDF");
+        Assert.Equal(Match.ItemNameMatch.None, Match.MatchItemName("paper.v2.docx", "paper.v2 notes.pdf"),
+            "a space inside another filename does not start a details row");
+    }
+
     public void AccessibilityIndexResolvesTheZipWhenShellPositionsAreUnavailable()
     {
         string[] items = ["其他文件", "附件1-4", "另一个文件", "附件1-4.zip"];

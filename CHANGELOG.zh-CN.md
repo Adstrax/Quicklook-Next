@@ -2,6 +2,10 @@
 
 > QuickLookNext Changelog starting from version `4.0.0`.
 
+## QuickLook-Next 7.2.7
+
+- **中键预览**：修复资源管理器隐藏扩展名时，同一文件夹内同名不同类型的文件无法用中键预览的问题。
+
 ## QuickLook-Next 7.2.6
 
 - **压缩包预览**：底部圆角贴合外框，搜索栏与右侧信息栏的分隔线对齐，三个搜索按钮贴右。Word 等支持铺满的文件去掉预览区外圈留边。
