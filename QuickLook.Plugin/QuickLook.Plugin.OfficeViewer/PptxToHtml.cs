@@ -199,18 +199,8 @@ internal static class PptxToHtml
         var cSld = slide.Root.Element(P + "cSld");
         var rels = ReadRels(archive, RelsPathFor(slidePath));
 
-        var layoutPath = TargetOf(rels, "slideLayout");
-        var layout = layoutPath is null ? null : ReadXml(archive, layoutPath);
-        var layoutRels = layoutPath is null
-            ? new Dictionary<string, string>()
-            : ReadRels(archive, RelsPathFor(layoutPath));
-        var masterPath = TargetOf(layoutRels, "slideMaster");
-        var master = masterPath is null ? null : ReadXml(archive, masterPath);
-        var masterRels = masterPath is null
-            ? new Dictionary<string, string>()
-            : ReadRels(archive, RelsPathFor(masterPath));
-        var layoutPlaceholders = PlaceholderShapes(layout?.Root?.Element(P + "cSld")?.Element(P + "spTree"));
-        var masterPlaceholders = PlaceholderShapes(master?.Root?.Element(P + "cSld")?.Element(P + "spTree"));
+        var (layout, layoutRels, layoutPlaceholders) = context.Design(TargetOf(rels, "slideLayout"));
+        var (master, masterRels, masterPlaceholders) = context.Design(TargetOf(layoutRels, "slideMaster"));
         var slidePlaceholders = layoutPlaceholders.Concat(masterPlaceholders).ToArray();
 
         var background = BackgroundCss(cSld, rels, context)
@@ -1602,12 +1592,14 @@ internal static class PptxToHtml
     private static string ImageUrl(RenderContext context, Dictionary<string, string> rels, string embed, double widthPx)
     {
         if (embed is null || string.IsNullOrEmpty(context.ImageFolder) ||
-            context.ImageCount >= MaxImages || !rels.TryGetValue(embed, out var entry))
+            !rels.TryGetValue(embed, out var entry))
             return null;
 
         var mediaPath = Part(entry).TrimStart('/');
         if (context.Cached(mediaPath) is { } cached)
             return cached;
+        if (context.ImageCount >= MaxImages)
+            return null;
 
         var media = context.Archive.GetEntry(mediaPath);
         if (media is null)
@@ -1621,7 +1613,6 @@ internal static class PptxToHtml
         if (name is null)
             return null;
 
-        context.ImageCount++;
         var url = $"https://{context.ImageHost}/{name}";
         context.Cache(mediaPath, url);
         return url;
@@ -2509,11 +2500,36 @@ internal static class PptxToHtml
         sb.Append(".ppt-table td{border:1px solid rgba(0,0,0,.25);padding:3px 6px;vertical-align:top}");
     }
 
+    private sealed record DesignPart(
+        XDocument Document, Dictionary<string, string> Relationships, IReadOnlyList<XElement> Placeholders);
+
     /// <summary>What one conversion needs to keep around: the archive, the picture folder and the theme.</summary>
     private sealed class RenderContext(
         ZipArchive archive, string imageFolder, string imageHost, ThemeColors theme)
     {
         private readonly Dictionary<string, string> _imageCache = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, DesignPart> _designs = new(StringComparer.Ordinal);
+        private readonly Queue<string> _designOrder = new();
+        private readonly DesignPart _emptyDesign = new(null, new(), []);
+
+        // Reuse read-only layout and master data within this deck only.
+        // Keep the working set bounded even when every slide has its own layout.
+        internal DesignPart Design(string path)
+        {
+            if (path is null)
+                return _emptyDesign;
+            if (_designs.TryGetValue(path, out var part))
+                return part;
+
+            var document = ReadXml(Archive, path);
+            var tree = document?.Root?.Element(P + "cSld")?.Element(P + "spTree");
+            part = new DesignPart(document, ReadRels(Archive, RelsPathFor(path)), PlaceholderShapes(tree));
+            if (_designs.Count >= 8)
+                _designs.Remove(_designOrder.Dequeue());
+            _designOrder.Enqueue(path);
+            _designs.Add(path, part);
+            return part;
+        }
 
         internal ZipArchive Archive { get; } = archive;
 
@@ -2523,7 +2539,7 @@ internal static class PptxToHtml
 
         internal ThemeColors Theme { get; } = theme;
 
-        internal int ImageCount { get; set; }
+        internal int ImageCount => _imageCache.Count;
 
         internal string Cached(string target) => _imageCache.GetValueOrDefault(target);
 

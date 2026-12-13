@@ -12,6 +12,7 @@ using System;
 using System.IO;
 using System.IO.Compression;
 using System.Text;
+using System.Xml.Linq;
 
 namespace QuickLook.Tests;
 
@@ -22,6 +23,62 @@ namespace QuickLook.Tests;
 /// </summary>
 internal class PptxToHtmlTests : SettingsFixture
 {
+    public void CachedPicturesRemainVisibleAfterTheImageLimit()
+    {
+        var path = Path.Combine(Root, "shared-pictures.pptx");
+        WritePresentation(path);
+        using (var archive = ZipFile.Open(path, ZipArchiveMode.Update))
+        {
+            XDocument Read(string part)
+            {
+                using var stream = archive.GetEntry(part).Open();
+                return XDocument.Load(stream);
+            }
+
+            const string slidePath = "ppt/slides/slide1.xml";
+            const string relsPath = "ppt/slides/_rels/slide1.xml.rels";
+            var slide = Read(slidePath);
+            var rels = Read(relsPath);
+            XNamespace p = "http://schemas.openxmlformats.org/presentationml/2006/main";
+            XNamespace a = "http://schemas.openxmlformats.org/drawingml/2006/main";
+            XNamespace r = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+            var tree = slide.Root.Element(p + "cSld").Element(p + "spTree");
+            var picture = tree.Element(p + "pic");
+            tree.RemoveNodes();
+            using var bytes = new MemoryStream();
+            using (var stream = archive.GetEntry("ppt/media/image1.png").Open())
+                stream.CopyTo(bytes);
+            for (int i = 1; i <= 80; i++)
+            {
+                Add(archive, $"ppt/media/sample{i}.png", bytes.ToArray());
+                rels.Root.Add(new XElement(rels.Root.Name.Namespace + "Relationship",
+                    new XAttribute("Id", $"sample{i}"), new XAttribute("Target", $"../media/sample{i}.png")));
+                var copy = new XElement(picture);
+                copy.Element(p + "blipFill").Element(a + "blip").SetAttributeValue(r + "embed", $"sample{i}");
+                tree.Add(copy);
+            }
+            tree.Add(new XElement(picture)); // Unseen image over budget.
+            tree.Add(new XElement(tree.Element(p + "pic"))); // Already saved.
+            archive.GetEntry(slidePath).Delete();
+            archive.GetEntry(relsPath).Delete();
+            Add(archive, slidePath, slide.ToString());
+            Add(archive, relsPath, rels.ToString());
+        }
+
+        var folder = OfficeImageStore.CreateFolder();
+        try
+        {
+            var content = PptxToHtml.Convert(path, folder, "test.local");
+            Assert.Equal(80, Directory.GetFiles(folder).Length, "the unique image budget is preserved");
+            Assert.Equal(2, content.Html.Split("https://test.local/img0.png").Length - 1,
+                "the first image is still displayed when referenced after the limit");
+        }
+        finally
+        {
+            OfficeImageStore.Cleanup(folder);
+        }
+    }
+
     public void PlaceholderGeometryAndPictureRelationshipsSurviveConversion()
     {
         var path = Path.Combine(Root, "inherited-placeholder.pptx");
