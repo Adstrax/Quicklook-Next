@@ -1156,20 +1156,60 @@ internal static class DocxToHtml
         "document.addEventListener('click',function(e){" +
         "var a=e.target&&e.target.closest?e.target.closest('a[href^=\"#\"]'):null;if(!a)return;" +
         "e.preventDefault();goTo(decodeURIComponent(a.getAttribute('href').slice(1)));});" +
-        "var officeNavHeadings=officeNavTargets.map((id,index)=>({index:index,element:document.getElementById(id)}))" +
-        ".filter(item=>item.element);var officeNavCurrent=-1;var officeNavTicking=false;" +
-        "function updateOfficeNavigation(){officeNavTicking=false;if(!officeNavHeadings.length)return;" +
-        "var mark=Math.max(80,Math.min(180,innerHeight*.22));var active=officeNavHeadings[0].index;" +
-        "for(var i=0;i<officeNavHeadings.length;i++){if(officeNavHeadings[i].element.getBoundingClientRect().top>mark)break;" +
-        "active=officeNavHeadings[i].index;}" +
-        "if(innerHeight+scrollY>=document.documentElement.scrollHeight-2)active=officeNavHeadings[officeNavHeadings.length-1].index;" +
-        "if(active===officeNavCurrent)return;officeNavCurrent=active;" +
-        "try{chrome.webview.postMessage(JSON.stringify({type:'office-position',index:active}))}catch(e){}}" +
-        "window.addEventListener('scroll',function(){if(officeNavTicking)return;officeNavTicking=true;" +
-        "requestAnimationFrame(updateOfficeNavigation);},{passive:true});" +
-        "new ResizeObserver(fitPage).observe(document.body);fitPage();" +
-        "window.addEventListener('load',function(){fitPage();updateOfficeNavigation();});" +
-        "setTimeout(updateOfficeNavigation,0);" + OverlayScrollScript + "</script>";
+        NavigationScript + OverlayScrollScript + "</script>";
+
+    private const string NavigationScript = """
+        (function(){
+          const headings = officeNavTargets.map((id,index) => ({index, element:document.getElementById(id)}))
+            .filter(item => item.element);
+          let positions = null, current = -1, frame = 0;
+
+          function update(){
+            frame = 0;
+            if (!positions) {
+              const offset = scrollY;
+              // A Word TOC can reference bookmarks out of document order.
+              positions = headings.map(item => ({
+                index:item.index, top:item.element.getBoundingClientRect().top + offset
+              })).sort((a,b) => a.top - b.top);
+            }
+            const mark = scrollY + Math.max(80, Math.min(180, innerHeight * .22));
+            let low = 0, high = positions.length;
+            while (low < high) {
+              const mid = Math.floor((low + high) / 2);
+              if (positions[mid].top <= mark) low = mid + 1;
+              else high = mid;
+            }
+            const height = document.documentElement.scrollHeight;
+            const atEnd = height > innerHeight && innerHeight + scrollY >= height - 2;
+            const active = positions[atEnd ? positions.length - 1 : Math.max(0, low - 1)].index;
+            if (active === current) return;
+            current = active;
+            try { chrome.webview.postMessage(JSON.stringify({type:'office-position',index:active})); } catch(e) {}
+          }
+
+          function schedule(){
+            if (headings.length && !frame) frame = requestAnimationFrame(update);
+          }
+          function invalidate(){
+            positions = null;
+            schedule();
+          }
+          function refit(){
+            fitPage();
+            invalidate();
+          }
+          new ResizeObserver(refit).observe(document.body);
+          window.addEventListener('load', refit);
+          refit();
+          if (!headings.length) return;
+          window.addEventListener('scroll', schedule, {passive:true});
+          window.addEventListener('resize', invalidate);
+          new ResizeObserver(invalidate).observe(doc);
+          document.addEventListener('load', invalidate, true);
+          document.fonts?.addEventListener('loadingdone', invalidate);
+        })();
+        """;
 
     private const string OverlayScrollScript = """
         (() => {
