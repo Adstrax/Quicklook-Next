@@ -60,6 +60,33 @@ internal class SpreadsheetFailureTests : SettingsFixture
             "the normal table header is still generated");
     }
 
+    public void MergeAcrossAWindowBoundaryReservesItsVisibleColumns()
+    {
+        var path = Path.Combine(Root, "continued.xlsx");
+        WriteMinimalWorkbook(path, """
+            <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+              <dimension ref="A1:D5"/>
+              <cols><col min="2" max="2" hidden="1"/></cols>
+              <sheetData>
+                <row r="1"><c r="A1"><v>100</v></c></row>
+                <row r="2"><c r="D2"><f>2+3</f><v>5</v></c></row>
+                <row r="3" hidden="1"><c r="D3"><v>6</v></c></row>
+                <row r="4"><c r="D4"><f>3+4</f><v>7</v></c></row>
+                <row r="5"><c r="D5"><v>8</v></c></row>
+              </sheetData>
+              <mergeCells count="1"><mergeCell ref="A1:C4"/></mergeCells>
+            </worksheet>
+            """);
+
+        var content = SpreadsheetPanel.BuildContent(path, null, 1, []);
+        Assert.Null(content.RenderError, "continued merge renders successfully");
+        Assert.True(content.Html.Contains("colspan=\"2\" rowspan=\"2\"", StringComparison.Ordinal),
+            "only the visible rows and columns of the continued merge occupy space");
+        Assert.True(content.Html.Contains("Formula: =2+3", StringComparison.Ordinal) &&
+                    content.Html.Contains("Formula: =3+4", StringComparison.Ordinal),
+            "formulas after a continued merge survive a hidden row");
+    }
+
     public void MergedCellsAndFormulasAreVisible()
     {
         var path = Path.Combine(Root, "formatted.xlsx");
@@ -340,7 +367,7 @@ internal class SpreadsheetFailureTests : SettingsFixture
         stream.Write(content);
     }
 
-    private static void WriteMinimalWorkbook(string path)
+    private static void WriteMinimalWorkbook(string path, string sheetXml = null)
     {
         using var file = File.Create(path);
         using var archive = new ZipArchive(file, ZipArchiveMode.Create);
@@ -460,7 +487,7 @@ internal class SpreadsheetFailureTests : SettingsFixture
         Add(
             archive,
             "xl/worksheets/sheet1.xml",
-            """
+            sheetXml ?? """
             <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
             <worksheet
                 xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"

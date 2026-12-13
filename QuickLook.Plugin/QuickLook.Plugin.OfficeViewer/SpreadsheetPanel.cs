@@ -99,11 +99,45 @@ public sealed class SpreadsheetPanel : OfficePanelBase, QuickLook.Common.Plugin.
             new(0, null, false, null, null);
     }
 
-    private sealed record MergedRange(int StartRow, int StartColumn, int EndRow, int EndColumn)
+    private sealed record MergedRange(int StartRow, int StartColumn, int EndRow, int EndColumn);
+
+    // Index only the visible portion. A merge crossing a page break needs a
+    // placeholder on the next page, or the cells to its right shift left.
+    private static MergedRange[,] IndexMerges(
+        SpreadsheetPage page, List<SpreadsheetRow> rows, List<int> columns, CancellationToken cancellation)
     {
-        public bool Contains(int row, int column)
-            => row >= StartRow && row <= EndRow &&
-               column >= StartColumn && column <= EndColumn;
+        if (page.MergedRanges.Count == 0 || rows.Count == 0 || columns.Count == 0)
+            return null;
+
+        var index = new MergedRange[rows.Count, columns.Count];
+        var numbers = rows.Select(row => row.Number).ToList();
+        foreach (var range in page.MergedRanges)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            var first = LowerBound(numbers, range.StartRow);
+            var left = LowerBound(columns, range.StartColumn);
+            if (first == rows.Count || numbers[first] > range.EndRow ||
+                left == columns.Count || columns[left] > range.EndColumn)
+                continue;
+
+            int last = first, right = left;
+            while (last + 1 < rows.Count && numbers[last + 1] <= range.EndRow)
+                last++;
+            while (right + 1 < columns.Count && columns[right + 1] <= range.EndColumn)
+                right++;
+
+            var visible = new MergedRange(first, left, last, right);
+            for (int r = first; r <= last; r++)
+                for (int c = left; c <= right; c++)
+                    index[r, c] ??= visible;
+        }
+        return index;
+
+        static int LowerBound(List<int> values, int value)
+        {
+            int position = values.BinarySearch(value);
+            return position < 0 ? ~position : position;
+        }
     }
 
     private sealed record SheetMetadata(
@@ -241,7 +275,7 @@ public sealed class SpreadsheetPanel : OfficePanelBase, QuickLook.Common.Plugin.
 
         return new OfficePanelContent
         {
-            Html = BuildHtml(sheet, page, start, total),
+            Html = BuildHtml(sheet, page, start, total, cancellation),
             Navigation = navigation,
             SelectedIndex = selected < 0 ? 0 : selected,
             ImageFolder = imageFolder,
@@ -286,7 +320,7 @@ public sealed class SpreadsheetPanel : OfficePanelBase, QuickLook.Common.Plugin.
     }
 
     private static string BuildHtml(
-        string sheet, SpreadsheetPage page, int start, int total)
+        string sheet, SpreadsheetPage page, int start, int total, CancellationToken cancellation)
     {
         var sb = new StringBuilder();
         sb.Append("<!DOCTYPE html><html><head><meta charset=\"utf-8\"><style>");
@@ -480,8 +514,10 @@ public sealed class SpreadsheetPanel : OfficePanelBase, QuickLook.Common.Plugin.
         }
         sb.Append("</tr></thead><tbody>");
 
+        var merges = IndexMerges(page, displayRows, visibleColumns, cancellation);
         for (var r = 0; r < displayRows.Count; r++)
         {
+            cancellation.ThrowIfCancellationRequested();
             var row = displayRows[r];
             var cells = row.Cells.ToDictionary(cell => cell.Column);
 
@@ -499,28 +535,16 @@ public sealed class SpreadsheetPanel : OfficePanelBase, QuickLook.Common.Plugin.
                     $"top:{rowTop.ToString("0.#", CultureInfo.InvariantCulture)}px;z-index:7");
             AppendInlineStyle(sb, rowNumberStyles);
             sb.Append('>').Append(row.Number.ToString("N0")).Append("</td>");
-            foreach (var column in visibleColumns)
+            for (int columnIndex = 0; columnIndex < visibleColumns.Count; columnIndex++)
             {
-                var merged = page.MergedRanges.FirstOrDefault(range =>
-                    range.Contains(row.Number, column));
-                if (merged is not null)
-                {
-                    var mergedStart = visibleColumns.First(candidate =>
-                        candidate >= merged.StartColumn && candidate <= merged.EndColumn);
-                    if (column != mergedStart || merged.StartRow != row.Number)
-                        continue;
-                }
+                var column = visibleColumns[columnIndex];
+                var merged = merges?[r, columnIndex];
+                if (merged != null && (merged.StartRow != r || merged.StartColumn != columnIndex))
+                    continue;
 
                 cells.TryGetValue(column, out var cell);
-                var colspan = merged is null
-                    ? 1
-                    : visibleColumns.Count(candidate =>
-                        candidate >= column && candidate <= merged.EndColumn);
-                var rowspan = merged is null
-                    ? 1
-                    : Math.Min(
-                        merged.EndRow - row.Number + 1,
-                        Math.Max(1, page.Rows.Count - r));
+                var colspan = merged == null ? 1 : merged.EndColumn - columnIndex + 1;
+                var rowspan = merged == null ? 1 : merged.EndRow - r + 1;
 
                 sb.Append("<td");
                 if (colspan > 1)
@@ -736,6 +760,7 @@ public sealed class SpreadsheetPanel : OfficePanelBase, QuickLook.Common.Plugin.
                 cancellation);
             cancellation.ThrowIfCancellationRequested();
             var result = new List<SpreadsheetRow>();
+            var formulasByRow = metadata.Formulas.ToLookup(pair => pair.Key.Row);
             var query = string.IsNullOrEmpty(sheet)
                 ? MiniExcel.Query(path, useHeaderRow: false)
                 : MiniExcel.Query(path, useHeaderRow: false, sheetName: sheet);
@@ -785,10 +810,9 @@ public sealed class SpreadsheetPanel : OfficePanelBase, QuickLook.Common.Plugin.
                         format.StyleCss);
                 }
 
-                foreach (var formula in metadata.Formulas)
+                foreach (var formula in formulasByRow[rowNumber])
                 {
-                    if (formula.Key.Row != rowNumber ||
-                        formula.Key.Column < 0 ||
+                    if (formula.Key.Column < 0 ||
                         formula.Key.Column >= MaxColumns ||
                         cells.ContainsKey(formula.Key.Column))
                         continue;
@@ -1042,7 +1066,9 @@ public sealed class SpreadsheetPanel : OfficePanelBase, QuickLook.Common.Plugin.
                 if (reader.LocalName == "mergeCell")
                 {
                     var reference = reader.GetAttribute("ref");
-                    if (TryParseRange(reference, out var range))
+                    if (TryParseRange(reference, out var range) &&
+                        range.StartRow <= lastRow && range.EndRow >= firstRow &&
+                        range.StartColumn < MaxColumns)
                         merged.Add(range);
                     continue;
                 }
