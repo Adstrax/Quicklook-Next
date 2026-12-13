@@ -31,7 +31,7 @@ using System.Windows.Media;
 
 namespace QuickLook.Plugin.TextViewer;
 
-public partial class Plugin : IViewer, IMoreMenu
+public partial class Plugin : IViewer, IMoreMenu, IPreviewQuiesce
 {
     /// <summary>
     /// RichTextBox parses the whole RTF document on the UI thread. Past this
@@ -185,6 +185,8 @@ public partial class Plugin : IViewer, IMoreMenu
             Margin = new Thickness(24),
         };
     }
+
+    public void Quiesce() => _tvp?.Dispose();
 
     public void Cleanup()
     {
