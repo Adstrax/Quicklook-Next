@@ -26,7 +26,7 @@ using System.Windows;
 
 namespace QuickLook.Plugin.CsvViewer;
 
-public sealed partial class Plugin : IViewer, IMoreMenu
+public sealed partial class Plugin : IViewer, IMoreMenu, IPreviewQuiesce
 {
     private CsvViewerPanel _panel;
     private string _currentPath;
@@ -55,7 +55,7 @@ public sealed partial class Plugin : IViewer, IMoreMenu
 
     public void View(string path, ContextObject context)
     {
-        CancelPendingLoad();
+        Quiesce();
 
         _currentPath = path;
         var panel = new CsvViewerPanel();
@@ -76,11 +76,17 @@ public sealed partial class Plugin : IViewer, IMoreMenu
         _ = LoadAsync(panel, path, context, cancellation);
     }
 
+    public void Quiesce()
+    {
+        CancelPendingLoad();
+        _panel?.CancelSearch();
+    }
+
     public void Cleanup()
     {
         GC.SuppressFinalize(this);
 
-        CancelPendingLoad();
+        Quiesce();
         _panel = null;
     }
 
