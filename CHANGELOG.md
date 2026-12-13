@@ -7,6 +7,13 @@
 > - **3.x and earlier** get one line per release here (closely related releases share a line); their
 >   detailed notes are kept in [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md).
 
+## QuickLook-Next 7.6.0
+
+- Improve middle-click lookup in large Explorer folders and cancel superseded preview, search and document loading tasks.
+- Make selected PDF thumbnails easier to see and improve Word outline tracking, Excel merged cells, PowerPoint images, CSV search and archive filtering.
+- Coordinate image, PDF and Office caches and improve idle cleanup and WebView2 resource handling.
+- Overlap plugin discovery with tray initialization and refit Word and PDF windows when moving between monitors.
+
 ## QuickLook-Next 7.2.8
 
 - Fixed native memory and COM reference leaks when looking up file names, reading Explorer and desktop selections, and resolving shortcuts.

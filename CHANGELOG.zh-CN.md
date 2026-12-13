@@ -2,6 +2,13 @@
 
 > QuickLookNext Changelog starting from version `4.0.0`.
 
+## QuickLook-Next 7.6.0
+
+- 优化资源管理器大文件夹中的中键定位，快速切换文件时取消已过期的预览、搜索和文档加载任务。
+- 加强 PDF 缩略图选中边框，改进 Word 目录跟随、Excel 合并单元格、PowerPoint 图片、CSV 搜索和压缩包筛选。
+- 统一图片、PDF 和 Office 缓存管理，改进空闲回收及 WebView2 资源释放。
+- 插件扫描与托盘初始化并行执行，改进 Word 和 PDF 跨显示器时的窗口尺寸适配。
+
 ## QuickLook-Next 7.2.8
 
 - 修复读取文件名、获取资源管理器和桌面选区、解析快捷方式时的原生内存与 COM 引用释放问题。
