@@ -23,28 +23,87 @@ namespace QuickLook.Plugin.ArchiveViewer.ArchiveFile;
 
 internal static class ArchiveTreeSearch
 {
-    public static List<ArchiveFileEntry> Filter(
+    public static (List<ArchiveFileEntry> Results, List<ArchiveFileEntry> Matches) Search(
         IEnumerable<ArchiveFileEntry> entries,
         string query,
         CancellationToken cancellationToken = default)
     {
         var results = new List<ArchiveFileEntry>();
+        var navigation = new List<ArchiveFileEntry>();
         var terms = ParseTerms(query);
         if (terms.Length == 0)
-            return results;
+            return (results, navigation);
 
         for (var i = 0; i < terms.Length; i++)
             terms[i] = terms[i].Replace('/', '\\');
 
-        foreach (var entry in entries)
+        // Walk in display order. Keep only the current path and its already
+        // copied prefix, so unmatched subtrees need no result objects.
+        var path = new List<(ArchiveFileEntry Source, int NextChild)>();
+        var copies = new List<ArchiveFileEntry>();
+        var hasFiles = false;
+        foreach (var root in entries)
         {
-            var branch = BuildBranch(entry, terms, cancellationToken);
-            if (branch != null)
-                results.Add(Materialize(branch, null, query, cancellationToken));
-        }
+            path.Add((root, -1));
+            while (path.Count > 0)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                int depth = path.Count - 1;
+                var (source, next) = path[depth];
+                if (next == -1)
+                {
+                    next = 0;
+                    if (Matches(source, terms))
+                    {
+                        while (copies.Count < path.Count)
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            var parent = copies.Count == 0 ? null : copies[^1];
+                            var copy = Copy(path[copies.Count].Source, parent, query);
+                            if (parent == null)
+                                results.Add(copy);
+                            else
+                                parent.IsExpanded = true;
+                            copies.Add(copy);
+                        }
 
-        return results;
+                        var match = copies[^1];
+                        match.IsSearchMatch = true;
+                        // Folders are navigation targets only for folder-only results.
+                        if (!hasFiles && !match.IsFolder)
+                        {
+                            navigation.Clear();
+                            hasFiles = true;
+                        }
+                        if (!hasFiles || !match.IsFolder)
+                            navigation.Add(match);
+                    }
+                }
+
+                if (next < source.Children.Count)
+                {
+                    path[depth] = (source, next + 1);
+                    path.Add((source.Children.Keys[next], -1));
+                }
+                else
+                {
+                    path.RemoveAt(depth);
+                    if (copies.Count > depth)
+                        copies.RemoveAt(depth);
+                }
+            }
+        }
+        return (results, navigation);
     }
+
+    private static ArchiveFileEntry Copy(ArchiveFileEntry source, ArchiveFileEntry parent, string query)
+        => new(source.Name, source.IsFolder, parent, source.ArchivePath)
+        {
+            Encrypted = source.Encrypted,
+            Size = source.Size,
+            ModifiedDate = source.ModifiedDate,
+            SearchQuery = query
+        };
 
     internal static string[] ParseTerms(string query)
     {
@@ -55,32 +114,7 @@ internal static class ArchiveTreeSearch
                 StringSplitOptions.RemoveEmptyEntries);
     }
 
-    private static SearchBranch BuildBranch(
-        ArchiveFileEntry entry,
-        IReadOnlyList<string> terms,
-        CancellationToken cancellationToken)
-    {
-        cancellationToken.ThrowIfCancellationRequested();
-
-        List<SearchBranch> children = null;
-        foreach (var child in entry.Children.Keys)
-        {
-            var childBranch = BuildBranch(child, terms, cancellationToken);
-            if (childBranch == null)
-                continue;
-
-            children ??= [];
-            children.Add(childBranch);
-        }
-
-        var isMatch = Matches(entry, terms);
-        if (!isMatch && children == null)
-            return null;
-
-        return new SearchBranch(entry, children ?? [], isMatch);
-    }
-
-    private static bool Matches(ArchiveFileEntry entry, IReadOnlyList<string> terms)
+    private static bool Matches(ArchiveFileEntry entry, string[] terms)
     {
         var name = entry.Name ?? string.Empty;
         string path = null;
@@ -96,66 +130,4 @@ internal static class ArchiveTreeSearch
 
         return true;
     }
-
-    private static ArchiveFileEntry Materialize(
-        SearchBranch branch,
-        ArchiveFileEntry parent,
-        string query,
-        CancellationToken cancellationToken)
-    {
-        cancellationToken.ThrowIfCancellationRequested();
-        var source = branch.Source;
-        var entry = new ArchiveFileEntry(
-            source.Name,
-            source.IsFolder,
-            parent,
-            source.ArchivePath)
-        {
-            Encrypted = source.Encrypted,
-            Size = source.Size,
-            ModifiedDate = source.ModifiedDate,
-            IsExpanded = source.IsFolder && branch.Children.Count > 0,
-            IsSearchMatch = branch.IsMatch,
-            SearchQuery = query
-        };
-
-        foreach (var child in branch.Children)
-            _ = Materialize(child, entry, query, cancellationToken);
-
-        return entry;
-    }
-
-    public static List<ArchiveFileEntry> GetNavigationMatches(
-        IEnumerable<ArchiveFileEntry> results)
-    {
-        var files = new List<ArchiveFileEntry>();
-        var folders = new List<ArchiveFileEntry>();
-
-        foreach (var entry in results)
-            CollectMatches(entry, files, folders);
-
-        return files.Count > 0 ? files : folders;
-    }
-
-    private static void CollectMatches(
-        ArchiveFileEntry entry,
-        List<ArchiveFileEntry> files,
-        List<ArchiveFileEntry> folders)
-    {
-        if (entry.IsSearchMatch)
-        {
-            if (entry.IsFolder)
-                folders.Add(entry);
-            else
-                files.Add(entry);
-        }
-
-        foreach (var child in entry.Children.Keys)
-            CollectMatches(child, files, folders);
-    }
-
-    private sealed record SearchBranch(
-        ArchiveFileEntry Source,
-        List<SearchBranch> Children,
-        bool IsMatch);
 }

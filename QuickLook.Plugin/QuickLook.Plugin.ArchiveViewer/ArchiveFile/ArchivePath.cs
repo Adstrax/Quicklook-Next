@@ -25,8 +25,17 @@ internal static class ArchivePath
         if (string.IsNullOrWhiteSpace(path))
             return string.Empty;
 
-        var parts = path.Replace('\\', '/')
-            .Split('/', StringSplitOptions.RemoveEmptyEntries);
+        // Most entries are already canonical. Avoid splitting and rebuilding
+        // their paths on every search, including for ordinary file extensions.
+        var canonical = path.Replace('/', '\\');
+        if (canonical[0] != '\\' && canonical[^1] != '\\' &&
+            !canonical.Contains(@"\\", StringComparison.Ordinal) &&
+            canonical != "." && !canonical.StartsWith(@".\", StringComparison.Ordinal) &&
+            !canonical.EndsWith(@"\.", StringComparison.Ordinal) &&
+            !canonical.Contains(@"\.\", StringComparison.Ordinal))
+            return canonical;
+
+        var parts = canonical.Split('\\', StringSplitOptions.RemoveEmptyEntries);
         var normalized = new List<string>(parts.Length);
         foreach (var part in parts)
         {

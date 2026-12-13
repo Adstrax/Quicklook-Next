@@ -35,7 +35,7 @@ internal class ArchiveTreeSearchTests
         _ = new ArchiveFileEntry("notes.txt", false, nested, @"docs\nested\notes.txt");
         _ = new ArchiveFileEntry("other", true);
 
-        var results = ArchiveTreeSearch.Filter([docs], "report");
+        var (results, _) = ArchiveTreeSearch.Search([docs], "report");
 
         Assert.Equal(1, results.Count, "one top-level branch remains");
         Assert.Equal("docs", results[0].Name, "the ancestor is kept");
@@ -58,9 +58,9 @@ internal class ArchiveTreeSearchTests
         _ = new ArchiveFileEntry("2026 report.pdf", false, folder,
             @"projects\finance\2026 report.pdf");
 
-        Assert.Equal(1, ArchiveTreeSearch.Filter([folder], "finance report").Count,
+        Assert.Equal(1, ArchiveTreeSearch.Search([folder], "finance report").Results.Count,
             "terms can be spread across the path and name");
-        Assert.Equal(0, ArchiveTreeSearch.Filter([folder], "finance invoice").Count,
+        Assert.Equal(0, ArchiveTreeSearch.Search([folder], "finance invoice").Results.Count,
             "one missing term excludes the entry");
     }
 
@@ -71,7 +71,7 @@ internal class ArchiveTreeSearchTests
         var report = new ArchiveFileEntry("report.pdf", false, nested, "docs/nested/report.pdf");
         report.ModifiedDate = new DateTime(2026, 1, 2);
 
-        var results = ArchiveTreeSearch.Filter([folder], @"docs\nested");
+        var (results, _) = ArchiveTreeSearch.Search([folder], @"docs\nested");
         var found = results[0].Children.Keys[0].Children.Keys[0];
 
         Assert.Equal("report.pdf", found.Name, "the matching path is found");
@@ -85,8 +85,35 @@ internal class ArchiveTreeSearchTests
         cancellation.Cancel();
 
         Assert.Throws<OperationCanceledException>(
-            () => ArchiveTreeSearch.Filter([source], "document", cancellation.Token),
+            () => ArchiveTreeSearch.Search([source], "document", cancellation.Token),
             "a canceled search reports cancellation");
+    }
+
+    public void DeepSearchLinksOnlyTheMatchingBranchWithoutChangingTheSource()
+    {
+        var root = new ArchiveFileEntry("root", true);
+        var folder = root;
+        for (int i = 0; i < 10000; i++)
+            folder = new ArchiveFileEntry("nested", true, folder);
+        _ = new ArchiveFileEntry("target.txt", false, folder);
+        var (results, matches) = ArchiveTreeSearch.Search([root], "target");
+        var result = results.Single();
+        for (int i = 0; i < 10001; i++)
+            result = result.Children.Keys.Single();
+        Assert.True(ReferenceEquals(result, matches.Single()), "navigation uses the displayed instance");
+        Assert.False(root.IsExpanded, "source tree expansion is unchanged");
+    }
+
+    public void FolderOnlyNavigationKeepsSeparateRootsAndDropsEmptyBranches()
+    {
+        var first = new ArchiveFileEntry("first", true);
+        _ = new ArchiveFileEntry("irrelevant", true, first);
+        _ = new ArchiveFileEntry("target", true, first);
+        var last = new ArchiveFileEntry("target2", true);
+        var (results, matches) = ArchiveTreeSearch.Search([first, last], "target");
+        Assert.Equal(2, matches.Count, "both folders are navigable");
+        Assert.True(ReferenceEquals(results[0].Children.Keys.Single(), matches[0]), "first branch");
+        Assert.True(ReferenceEquals(results[1], matches[1]), "second root");
     }
 
     public void NavigationUsesFilesBeforeFolders()
@@ -95,8 +122,7 @@ internal class ArchiveTreeSearchTests
         var report = new ArchiveFileEntry("report.pdf", false, folder, @"documents\report.pdf");
         _ = new ArchiveFileEntry("notes.txt", false, folder, @"documents\notes.txt");
 
-        var results = ArchiveTreeSearch.Filter([folder], "documents");
-        var matches = ArchiveTreeSearch.GetNavigationMatches(results);
+        var (_, matches) = ArchiveTreeSearch.Search([folder], "documents");
 
         Assert.Equal(2, matches.Count, "matching files are navigation targets");
         Assert.Equal("notes.txt", matches[0].Name,

@@ -416,15 +416,15 @@ public partial class ArchiveFileListView : UserControl, IDisposable
         try
         {
             var items = _unfilteredItems ?? [];
-            var results = await Task.Run(
-                () => ArchiveTreeSearch.Filter(items, query, cancellation.Token),
+            var (results, matches) = await Task.Run(
+                () => ArchiveTreeSearch.Search(items, query, cancellation.Token),
                 cancellation.Token);
 
             if (_disposed || version != _searchVersion)
                 return;
 
             _visibleSearchResults = results;
-            _searchMatches = ArchiveTreeSearch.GetNavigationMatches(results);
+            _searchMatches = matches;
             _completedSearchQuery = query;
             _activeSearchIndex = -1;
             treeView.ItemsSource = results;
