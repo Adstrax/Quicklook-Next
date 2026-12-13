@@ -75,7 +75,10 @@
                     </Grid>
                     <DataTemplate.Triggers>
                         <DataTrigger Binding="{Binding RelativeSource={RelativeSource Mode=FindAncestor, AncestorType={x:Type ListBoxItem}}, Path=IsSelected}" Value="True">
-                            <Setter TargetName="bbd" Property="BorderBrush" Value="#DD0027FF" />
+                            <!-- Grow outward so selection never resizes the page image. -->
+                            <Setter TargetName="bbd" Property="BorderBrush" Value="#2385FF" />
+                            <Setter TargetName="bbd" Property="BorderThickness" Value="3" />
+                            <Setter TargetName="bbd" Property="Margin" Value="-2" />
                         </DataTrigger>
                     </DataTemplate.Triggers>
                 </DataTemplate>
