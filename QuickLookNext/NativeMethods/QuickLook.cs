@@ -823,6 +823,22 @@ internal static class QuickLookNext
 
             folderPath = FolderPath(folderView);
 
+            // Explorer can virtualize rows. A numeric AutomationId is only a hint:
+            // verify the item in this view and keep position matching for collisions.
+            var itemName = uiaItemIndex >= 0 && uiaItemIndex < itemCount
+                ? ItemName(folderView, uiaItemIndex)
+                : null;
+            if (IsUniqueLocalHit(folderPath, itemName, hitName))
+            {
+                var candidate = ItemFileSystemPath(folderView, uiaItemIndex);
+                if (string.Equals(Path.GetDirectoryName(candidate), folderPath, StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(Path.GetFileName(candidate), itemName, StringComparison.OrdinalIgnoreCase))
+                {
+                    resolution = $"verified view item {uiaItemIndex}";
+                    return candidate;
+                }
+            }
+
             var names = new string[itemCount];
             for (var i = 0; i < itemCount; i++)
                 names[i] = ItemName(folderView, i);
@@ -843,6 +859,38 @@ internal static class QuickLookNext
         {
             if (view != null)
                 Marshal.ReleaseComObject(view);
+        }
+    }
+
+    internal static bool IsUniqueLocalHit(string folder, string candidate, string label)
+    {
+        if (string.IsNullOrEmpty(folder) || !Path.IsPathFullyQualified(folder) ||
+            !char.IsAsciiLetter(folder[0]) ||
+            MatchItemName(candidate, label) is not (ItemNameMatch.Exact or ItemNameMatch.DisplayName))
+            return false;
+
+        try
+        {
+            if (new DriveInfo(folder[..1]).DriveType != DriveType.Fixed)
+                return false;
+
+            // One local directory listing avoids a cross-process Shell call per item.
+            var found = false;
+            foreach (var entry in Directory.EnumerateFileSystemEntries(folder))
+            {
+                var name = Path.GetFileName(entry);
+                if (MatchItemName(name, label) == ItemNameMatch.None)
+                    continue;
+                if (found || !string.Equals(name, candidate, StringComparison.OrdinalIgnoreCase))
+                    return false;
+                found = true;
+            }
+
+            return found;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            return false;
         }
     }
 
@@ -1313,14 +1361,16 @@ internal static class QuickLookNext
     }
 
     /// <summary>
-    /// The position of a list item in its accessibility container. Explorer's details view does not
-    /// implement IFolderView::GetItemPosition, but its ListItem elements are in the same order as the
-    /// files the folder view enumerates, so this gives the pressed row without relying on coordinates.
+    /// Prefer Explorer's numeric item ID over an ordinal among visible rows. Both
+    /// are hints that must be checked against the Shell view before use.
     /// </summary>
     private static int ReadUiaListItemIndex(System.Windows.Automation.AutomationElement item)
     {
         try
         {
+            if (int.TryParse(item.Current.AutomationId, out var index) && index >= 0)
+                return index;
+
             var walker = System.Windows.Automation.TreeWalker.ControlViewWalker;
             var container = walker.GetParent(item);
 

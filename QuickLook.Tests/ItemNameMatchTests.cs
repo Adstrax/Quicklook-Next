@@ -16,6 +16,7 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 using System;
+using System.IO;
 using Match = QuickLookNext.NativeMethods.QuickLookNext;
 
 namespace QuickLook.Tests;
@@ -162,6 +163,29 @@ internal class ItemNameMatchTests
     public void AnEmptyFolderFindsNothing()
     {
         Assert.Equal(-1, Match.FindItemIndex(Array.Empty<string>(), "photo.jpg"), "no items");
+    }
+
+    public void LocalHitRequiresOneMatchingFileAndTheCorrectViewItem()
+    {
+        var folder = Directory.CreateTempSubdirectory("ql-hit-");
+        try
+        {
+            if (new DriveInfo(folder.Root.FullName).DriveType != DriveType.Fixed)
+                return;
+
+            var path = folder.FullName;
+            File.WriteAllText(Path.Combine(path, "report.v2.txt"), "text");
+            Assert.True(Match.IsUniqueLocalHit(path, "report.v2.txt", "report.v2"), "unique hidden extension");
+            Assert.True(!Match.IsUniqueLocalHit(path, "report.v2.md", "report.v2"), "stale view index");
+            File.WriteAllText(Path.Combine(path, "report.v2.md"), "markdown");
+            Assert.True(!Match.IsUniqueLocalHit(path, "report.v2.txt", "report.v2"), "ambiguous hidden extension");
+            Assert.True(Match.IsUniqueLocalHit(path, "report.v2.txt", "report.v2.txt"), "visible extension");
+            Assert.True(!Match.IsUniqueLocalHit(path, "report.v2.txt", "report.v…"), "truncated label");
+        }
+        finally
+        {
+            folder.Delete(recursive: true);
+        }
     }
 
     public void ThePressedPositionBeatsAnOrderDifferentAccessibilityIndex()
