@@ -23,7 +23,7 @@ internal static class OfficePanelNavigation
 {
     private const string BodyEnd = "</body>";
     private const string WordReadingArea = "<main class=\"doc-reading-area\"";
-    internal const int WordRailWidth = 256;
+    internal const int WordRailWidth = DocumentWindowSizing.WordRailWidth;
 
     internal static string Inject(
         string html,

@@ -82,7 +82,7 @@ public sealed class Plugin : IViewer
 
         // Don't load the document just to size the window. View loads it once
         // and resizes afterwards, so the PDF is not parsed twice.
-        context.PreferredSize = new Size { Width = 800, Height = 600 };
+        context.PreferredSize = ContextObject.DefaultPreviewSize;
     }
 
     public void View(string path, ContextObject context)
@@ -295,15 +295,7 @@ public sealed class Plugin : IViewer
 
     private void ResizeWindowToContent(ContextObject context)
     {
-        var desktop = context.HostDesktopSize;
-        if (desktop.Width <= 0d || desktop.Height <= 0d)
-            desktop = WindowHelper.GetCurrentDesktopSize();
-
-        context.PreferredSize = DocumentWindowSizing.FitPageAndRail(
-            _pdfControl.GetDesiredControlSize(),
-            desktop,
-            0.9d,
-            _pdfControl.TotalPages > 1);
+        context.SetPreferredPageSize(_pdfControl.GetDesiredControlSize(), _pdfControl.TotalPages > 1);
 
         // v3.31.0: ask the host through the public ContextObject API instead of
         // reflecting into QuickLookNext.ViewerWindow's private

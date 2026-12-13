@@ -300,7 +300,7 @@ public sealed partial class Plugin : IViewer, IMoreMenu, IPreviewQuiesce
             }
         }
         else
-            context.PreferredSize = new Size(800, 600);
+            context.PreferredSize = ContextObject.DefaultPreviewSize;
 
         context.Theme = (Themes)SettingHelper.Get("LastTheme", 1, "QuickLook.Plugin.ImageViewer");
 

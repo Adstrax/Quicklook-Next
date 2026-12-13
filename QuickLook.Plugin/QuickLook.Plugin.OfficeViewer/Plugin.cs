@@ -146,15 +146,7 @@ public sealed class Plugin : IViewer, IPreviewQuiesce
             var paper = DocxToHtml.ReadPaperSize(path);
             if (paper is not null)
             {
-                var desktop = context.HostDesktopSize;
-                if (desktop.Width <= 0d || desktop.Height <= 0d)
-                    desktop = WindowHelper.GetCurrentDesktopSize();
-                var pdfSize = DocumentWindowSizing.FitPageAndRail(
-                    new Size(paper.Width, paper.Height), desktop, 0.9d, showRail: true);
-                const double a4PortraitRatio = 210d / 297d;
-                var width = pdfSize.Height * a4PortraitRatio + OfficePanelNavigation.WordRailWidth;
-                context.PreferredSize = new Size(
-                    desktop.Width > 0d ? Math.Min(width, desktop.Width) : width, pdfSize.Height);
+                context.SetPreferredWordSize(new Size(paper.Width, paper.Height));
                 return;
             }
         }

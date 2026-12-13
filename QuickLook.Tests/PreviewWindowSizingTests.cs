@@ -293,6 +293,60 @@ internal class PreviewWindowSizingTests
         Assert.Equal(453d, context.PreferredSize.Width, "the fixed size is untouched");
     }
 
+    public void PdfRefitPreservesThePageAndRailChoice()
+    {
+        var page = new Size(595, 842);
+        foreach (var rail in new[] { false, true })
+        {
+            var context = new ContextObject { HostDesktopSize = ScreenFullHd };
+            context.SetPreferredPageSize(page, rail);
+            context.HostDesktopSize = new Size(960, 720);
+            Assert.True(context.RefitToHostDesktop(), "PDF follows the smaller display");
+            Assert.Equal(DocumentWindowSizing.FitPageAndRail(page, context.HostDesktopSize, 0.9, rail),
+                context.PreferredSize, "only multi-page PDFs reserve a rail");
+            Assert.False(context.RefitToHostDesktop(), "repeated placement is stable");
+        }
+    }
+
+    public void WordKeepsA4ReadingAreaAndRefitsOnNarrowScreens()
+    {
+        var paper = new Size(612, 792);
+        var context = new ContextObject { HostDesktopSize = ScreenFullHd };
+        context.SetPreferredWordSize(paper);
+        var size = context.PreferredSize;
+        Assert.True(Math.Abs((size.Width - 256) / size.Height - 210d / 297d) < 1e-9,
+            "outline is separate from the A4 reading area");
+        context.HostDesktopSize = new Size(600, 900);
+        Assert.True(context.RefitToHostDesktop(), "Word follows the new monitor");
+        Assert.True(context.PreferredSize.Width <= 600, "outline and paper stay on screen");
+        context.HostDesktopSize = ScreenFullHd;
+        context.RefitToHostDesktop();
+        Assert.Equal(size, context.PreferredSize, "round trip has no accumulated scaling");
+    }
+
+    public void FixedSizeSupersedesDocumentAndImageFits()
+    {
+        var context = new ContextObject { HostDesktopSize = ScreenFullHd };
+        context.SetPreferredWordSize(new Size(595, 842));
+        context.PreferredSize = new Size(460, 216);
+        context.HostDesktopSize = new Size(900, 700);
+        Assert.False(context.RefitToHostDesktop(), "explicit panel size wins");
+        Assert.Equal(new Size(460, 216), context.PreferredSize, "fixed panel retained");
+        context.SetPreferredSizeFit(new Size(3000, 2000), 0.8);
+        context.PreferredSize = ContextObject.DefaultPreviewSize;
+        context.HostDesktopSize = ScreenFullHd;
+        Assert.False(context.RefitToHostDesktop(), "image fallback cancels the fit");
+    }
+
+    public void ResetClearsPageSizingBeforeTheNextPreview()
+    {
+        var context = new ContextObject { HostDesktopSize = ScreenFullHd };
+        context.SetPreferredPageSize(new Size(595, 842), true);
+        context.Reset();
+        context.HostDesktopSize = new Size(900, 700);
+        Assert.False(context.RefitToHostDesktop(), "previous document size forgotten");
+    }
+
     public void TheFitRequestIsForgottenBetweenPreviews()
     {
         var context = new ContextObject { HostDesktopSize = ScreenFullHd };

@@ -22,6 +22,20 @@ namespace QuickLook.Common.Helpers;
 public static class DocumentWindowSizing
 {
     public const double RailWidth = 180d;
+    public const int WordRailWidth = 256;
+    public const double DesktopFraction = 0.9d;
+
+    // Preserve the PDF reference height and the A4 reading area. The Word
+    // outline is additional space, independent of the document aspect ratio.
+    public static Size FitWord(Size pageSize, Size desktop)
+    {
+        var reference = FitPageAndRail(pageSize, desktop, DesktopFraction, showRail: true);
+        if (!IsUsable(reference.Height))
+            return new Size();
+        var width = reference.Height * (210d / 297d) + WordRailWidth;
+        return new Size(IsUsable(desktop.Width) ? Math.Min(width, desktop.Width) : width,
+            reference.Height);
+    }
 
     public static Size FitPageAndRail(Size pageSize, Size desktop, double maxRatio, bool showRail)
     {
