@@ -60,6 +60,8 @@ public partial class ImagePanel : UserControl, INotifyPropertyChanged, IDisposab
     /// </summary>
     private double _maxZoomFactor = 8d;
     private MetaProvider _meta;
+    private readonly LatestPreviewRequest _metadataRequest = new();
+    private bool _metadataStarted;
     private double _minZoomFactor = 0.1d;
     private BitmapScalingMode _renderMode = BitmapScalingMode.Linear;
     private bool _showZoomLevelInfo = true;
@@ -100,10 +102,7 @@ public partial class ImagePanel : UserControl, INotifyPropertyChanged, IDisposab
 
         buttonReverseColor.Click += OnReverseColorOnClick;
 
-        buttonMeta.Click += (sender, e) =>
-            textMeta.Visibility = textMeta.Visibility == Visibility.Collapsed
-                ? Visibility.Visible
-                : Visibility.Collapsed;
+        buttonMeta.Click += (sender, e) => ToggleMetadata();
 
         buttonBackgroundColour.Click += OnBackgroundColourOnClick;
 
@@ -204,7 +203,7 @@ public partial class ImagePanel : UserControl, INotifyPropertyChanged, IDisposab
 
         _ = meta.GetSize();
 
-        LoadMetaAsync();
+
         Theme = ContextObject.Theme;
     }
 
@@ -453,6 +452,7 @@ public partial class ImagePanel : UserControl, INotifyPropertyChanged, IDisposab
     public void Dispose()
     {
         _quiesced = true;
+        _metadataRequest.Invalidate();
         _detailTimer?.Stop();
         _detailTimer = null;
         _zoomChangedTimer?.Stop();
@@ -473,6 +473,7 @@ public partial class ImagePanel : UserControl, INotifyPropertyChanged, IDisposab
             return;
 
         _quiesced = true;
+        _metadataRequest.Invalidate();
         _detailTimer?.Stop();
         _zoomChangedTimer?.Stop();
         _readyTimer?.Stop();
@@ -555,48 +556,64 @@ public partial class ImagePanel : UserControl, INotifyPropertyChanged, IDisposab
         SettingHelper.Set("LastTheme", (int)Theme, "QuickLook.Plugin.ImageViewer");
     }
 
-    /// <summary>
-    /// v1.2.13: build the metadata panel on a background thread so the native
-    /// exiv2 call no longer sits between the window showing and the first image
-    /// frame (the spinner). The text is applied to the UI once ready.
-    /// </summary>
-    private void LoadMetaAsync()
+    internal void ToggleMetadata()
     {
-        _ = Task.Run(() =>
+        if (_quiesced || Meta == null)
+            return;
+
+        textMeta.Visibility = textMeta.Visibility == Visibility.Collapsed
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+        if (_metadataStarted)
+            return;
+
+        _metadataStarted = true;
+        textMeta.Text = "…";
+        _ = LoadMetaAsync(Meta);
+    }
+
+    private async Task LoadMetaAsync(MetaProvider meta)
+    {
+        var request = _metadataRequest.Begin();
+        try
         {
-            try
+            var entries = await Task.Run(() =>
             {
-                var entries = Meta.GetExif().Values
+                var values = meta.GetExif().Values;
+                request.ThrowIfCancellationRequested();
+                return values
                     .Where(m => !string.IsNullOrWhiteSpace(m.Item1) && !string.IsNullOrWhiteSpace(m.Item2))
                     .Select(m => (Label: m.Item1, Value: m.Item2))
                     .ToList();
-
-                Dispatcher.BeginInvoke(new Action(() =>
-                {
-                    if (_quiesced)
-                        return;
-
-                    textMeta.Inlines.Clear();
-                    foreach (var (label, value) in entries)
-                    {
-                        textMeta.Inlines.Add(new Run(label) { FontWeight = FontWeights.SemiBold });
-                        textMeta.Inlines.Add(": ");
-                        textMeta.Inlines.Add(value);
-                        textMeta.Inlines.Add("\r\n");
-                    }
-
-                    if (textMeta.Inlines.Count > 0)
-                        textMeta.Inlines.Remove(textMeta.Inlines.LastInline);
-                    else
-                        MetaIconVisibility = Visibility.Collapsed;
-                }), DispatcherPriority.Background);
-            }
-            catch (Exception e)
+            }, request);
+            if (request.IsCancellationRequested)
+                return;
+            if (entries.Count == 0)
             {
-                Debug.WriteLine(e);
+                ShowMissingMetadata();
+                return;
             }
-        });
+
+            textMeta.Inlines.Clear();
+            foreach (var (label, value) in entries)
+            {
+                if (textMeta.Inlines.Count > 0)
+                    textMeta.Inlines.Add(new LineBreak());
+                textMeta.Inlines.Add(new Run(label) { FontWeight = FontWeights.SemiBold });
+                textMeta.Inlines.Add(": ");
+                textMeta.Inlines.Add(value);
+            }
+        }
+        catch (OperationCanceledException) when (request.IsCancellationRequested) { }
+        catch (Exception e)
+        {
+            Debug.WriteLine(e);
+            if (!request.IsCancellationRequested)
+                ShowMissingMetadata();
+        }
     }
+
+    private void ShowMissingMetadata() => textMeta.Text = GetImageString("Image_NoMetadata", "No image information available");
 
     public event EventHandler<int> ImageScrolled;
 

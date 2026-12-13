@@ -148,13 +148,7 @@
                    FontSize="11"
                    Foreground="{DynamicResource WindowTextForeground}"
                    IsHitTestVisible="False"
-                   Visibility="Collapsed">
-            <TextBlock.Inlines>
-                <Run FontWeight="SemiBold">Camera maker</Run>
-                <Run>:&#160;</Run>
-                <Run>SONY</Run>
-            </TextBlock.Inlines>
-        </TextBlock>
+                   Visibility="Collapsed" />
         <StackPanel x:Name="errorPanel"
                     MaxWidth="680"
                     Margin="32"
