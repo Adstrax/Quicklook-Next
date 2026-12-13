@@ -61,8 +61,10 @@ internal static class QuickLookNext
     /// </summary>
     private const int SIGDN_FILESYSPATH = unchecked((int)0x80058000);
 
+    // Both Shell name APIs return CoTaskMem strings. LPWStr out parameters let the
+    // interop marshaler copy and free them, including on early returns.
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
-    private static extern int SHGetNameFromIDList(IntPtr pidl, int sigdnName, out IntPtr ppszName);
+    private static extern int SHGetNameFromIDList(IntPtr pidl, int sigdnName, [MarshalAs(UnmanagedType.LPWStr)] out string ppszName);
 
     [DllImport("shell32.dll")]
     private static extern void ILFree(IntPtr pidl);
@@ -198,15 +200,13 @@ internal static class QuickLookNext
         out string selectedPath)
     {
         selectedPath = string.Empty;
-        IntPtr psvPtr = IntPtr.Zero;
         IShellView view = null;
 
         try
         {
-            if (browser.QueryActiveShellView(out psvPtr) != S_OK || psvPtr == IntPtr.Zero)
+            if (browser.QueryActiveShellView(out view) != S_OK || view == null)
                 return false;
 
-            view = (IShellView)Marshal.GetObjectForIUnknown(psvPtr);
             if (view is not IFolderView folderView)
                 return false;
 
@@ -289,9 +289,8 @@ internal static class QuickLookNext
         {
             foreach (var kind in new[] { SIGDN_PARENTRELATIVEPARSING, SIGDN_NORMALDISPLAY })
             {
-                if (SHGetNameFromIDList(pidl, kind, out var namePtr) == S_OK && namePtr != IntPtr.Zero)
+                if (SHGetNameFromIDList(pidl, kind, out var value) == S_OK)
                 {
-                    var value = Marshal.PtrToStringUni(namePtr);
                     if (!string.IsNullOrEmpty(value))
                         return value;
                 }
@@ -323,6 +322,25 @@ internal static class QuickLookNext
             StringComparison.OrdinalIgnoreCase);
     }
 
+    private static IShellBrowser GetWindowBrowser(object dispatch)
+    {
+        if (dispatch == null)
+            return null;
+
+        try
+        {
+            var provider = (IServiceProvider)dispatch;
+            var browserIid = IID_IShellBrowser;
+            return provider.QueryService(ref browserIid, ref browserIid, out var browser) == S_OK
+                ? browser
+                : null;
+        }
+        finally
+        {
+            Marshal.ReleaseComObject(dispatch);
+        }
+    }
+
     /// <summary>
     /// Every folder window's shell browser, foreground first. The order matters: the first pass
     /// wants the window the user is working in.
@@ -348,26 +366,18 @@ internal static class QuickLookNext
             {
                 try
                 {
-                    var dispObj = windows.Item(i);
-                    if (dispObj == null)
+                    var browser = GetWindowBrowser((object)windows.Item(i));
+                    if (browser == null)
                         continue;
 
-                    var provider = (IServiceProvider)dispObj;
-                    var browserIid = IID_IShellBrowser;
-                    if (provider.QueryService(ref browserIid, ref browserIid, out var sbPtr) != S_OK)
-                        continue;
-
-                    var browser = (IShellBrowser)Marshal.GetObjectForIUnknown(sbPtr);
+                    browsers.Add(browser);
                     searched++;
 
                     if (browser.GetWindow(out var phwnd) == S_OK &&
                         (phwnd == foreground || (tabWindow != IntPtr.Zero && tabWindow == phwnd)))
                     {
+                        browsers.RemoveAt(browsers.Count - 1);
                         browsers.Insert(0, browser);
-                    }
-                    else
-                    {
-                        browsers.Add(browser);
                     }
                 }
                 catch (Exception e)
@@ -738,24 +748,22 @@ internal static class QuickLookNext
             Marshal.WriteIntPtr(emptyVariant + 16, IntPtr.Zero);
 
             var hr = shellWindows.FindWindowSW(emptyVariant, emptyVariant,
-                SWC_DESKTOP, out _, SWFO_NEEDDISPATCH, out var desktopDispatchPtr);
-            if (hr != S_OK || desktopDispatchPtr == IntPtr.Zero)
+                SWC_DESKTOP, out _, SWFO_NEEDDISPATCH, out desktopDispatch);
+            if (hr != S_OK || desktopDispatch == null)
             {
                 resolution = $"the desktop shell route returned 0x{hr:X8}";
                 return string.Empty;
             }
 
-            desktopDispatch = Marshal.GetObjectForIUnknown(desktopDispatchPtr);
             var provider = (IServiceProvider)desktopDispatch;
             var browserIid = IID_IShellBrowser;
-            hr = provider.QueryService(ref browserIid, ref browserIid, out var browserPtr);
-            if (hr != S_OK || browserPtr == IntPtr.Zero)
+            hr = provider.QueryService(ref browserIid, ref browserIid, out browser);
+            if (hr != S_OK || browser == null)
             {
                 resolution = $"the desktop shell did not provide a folder browser (0x{hr:X8})";
                 return string.Empty;
             }
 
-            browser = (IShellBrowser)Marshal.GetObjectForIUnknown(browserPtr);
             return ReadItemPathByName(browser, hitName, screenX, screenY, hitBounds, uiaItemIndex,
                 out _, out _, out resolution);
         }
@@ -800,15 +808,13 @@ internal static class QuickLookNext
         itemCount = 0;
         folderPath = string.Empty;
         resolution = string.Empty;
-        IntPtr psvPtr = IntPtr.Zero;
         IShellView view = null;
 
         try
         {
-            if (browser.QueryActiveShellView(out psvPtr) != S_OK || psvPtr == IntPtr.Zero)
+            if (browser.QueryActiveShellView(out view) != S_OK || view == null)
                 return string.Empty;
 
-            view = (IShellView)Marshal.GetObjectForIUnknown(psvPtr);
             if (view is not IFolderView folderView)
                 return string.Empty;
 
@@ -1209,19 +1215,26 @@ internal static class QuickLookNext
 
     private static string ShellItemPath(IntPtr shellItem)
     {
+        IShellItem item = null;
         try
         {
-            var item = (IShellItem)Marshal.GetObjectForIUnknown(shellItem);
-            if (item.GetDisplayName(SIGDN_FILESYSPATH, out var namePtr) != S_OK || namePtr == IntPtr.Zero)
+            item = (IShellItem)Marshal.GetObjectForIUnknown(shellItem);
+            if (item.GetDisplayName(SIGDN_FILESYSPATH, out var path) != S_OK || string.IsNullOrEmpty(path))
                 return string.Empty;
 
             // A shortcut is previewed through its target, the same as the Space key does with a selection.
-            return ResolveShortcut(Marshal.PtrToStringUni(namePtr) ?? string.Empty);
+            return ResolveShortcut(path);
         }
         catch (Exception e)
         {
             Debug.WriteLine(e);
             return string.Empty;
+        }
+        finally
+        {
+            // The caller owns the original pointer. Release only our wrapper here.
+            if (item != null)
+                Marshal.ReleaseComObject(item);
         }
     }
 
@@ -1452,16 +1465,10 @@ internal static class QuickLookNext
             {
                 try
                 {
-                    object dispObj = shellWindows.Item(i);
-                    if (dispObj == null)
+                    var browser = GetWindowBrowser((object)shellWindows.Item(i));
+                    if (browser == null)
                         continue;
 
-                    var provider = (IServiceProvider)dispObj;
-                    var browserIid = IID_IShellBrowser;
-                    if (provider.QueryService(ref browserIid, ref browserIid, out var sbPtr) != S_OK)
-                        continue;
-
-                    var browser = (IShellBrowser)Marshal.GetObjectForIUnknown(sbPtr);
                     try
                     {
                         if (browser.GetWindow(out var phwnd) != S_OK)
@@ -1487,7 +1494,7 @@ internal static class QuickLookNext
         }
         finally
         {
-            Marshal.FinalReleaseComObject(shellWindows);
+            Marshal.ReleaseComObject(shellWindows);
         }
 
         return string.Empty;
@@ -1513,9 +1520,10 @@ internal static class QuickLookNext
         var shellWindows = (IShellWindows)Activator.CreateInstance(
             Type.GetTypeFromCLSID(CLSID_ShellWindows));
 
-        var emptyVariant = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(VARIANT)));
+        var emptyVariant = IntPtr.Zero;
         try
         {
+            emptyVariant = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(VARIANT)));
             // vt = VT_EMPTY, everything else zero.
             Marshal.WriteInt16(emptyVariant, 0, 0);
             Marshal.WriteInt16(emptyVariant, 2, 0);
@@ -1525,19 +1533,17 @@ internal static class QuickLookNext
             Marshal.WriteIntPtr(emptyVariant + 16, IntPtr.Zero);
 
             var hr = shellWindows.FindWindowSW(emptyVariant, emptyVariant,
-                SWC_DESKTOP, out var hwnd, SWFO_NEEDDISPATCH, out var dispPtr);
-            if (hr != S_OK || dispPtr == IntPtr.Zero)
+                SWC_DESKTOP, out var hwnd, SWFO_NEEDDISPATCH, out var disp);
+            if (hr != S_OK || disp == null)
                 return string.Empty;
 
-            var disp = Marshal.GetObjectForIUnknown(dispPtr);
             try
             {
                 var provider = (IServiceProvider)disp;
                 var browserIid = IID_IShellBrowser;
-                if (provider.QueryService(ref browserIid, ref browserIid, out var sbPtr) != S_OK)
+                if (provider.QueryService(ref browserIid, ref browserIid, out var browser) != S_OK || browser == null)
                     return string.Empty;
 
-                var browser = (IShellBrowser)Marshal.GetObjectForIUnknown(sbPtr);
                 try
                 {
                     return GetSelectedInternal(browser);
@@ -1555,6 +1561,7 @@ internal static class QuickLookNext
         finally
         {
             Marshal.FreeHGlobal(emptyVariant);
+            Marshal.ReleaseComObject(shellWindows);
         }
     }
 
@@ -1599,19 +1606,17 @@ internal static class QuickLookNext
 
     private static string GetSelectedInternal(IShellBrowser browser)
     {
-        var hrShellView = browser.QueryActiveShellView(out var psvPtr);
-        if (hrShellView != S_OK || psvPtr == IntPtr.Zero)
+        var hrShellView = browser.QueryActiveShellView(out var view);
+        if (hrShellView != S_OK || view == null)
             return string.Empty;
 
-        var view = (IShellView)Marshal.GetObjectForIUnknown(psvPtr);
         try
         {
             var dataObjectIid = IID_IDataObject;
-            var hrItemObject = view.GetItemObject(SVGIO_SELECTION, ref dataObjectIid, out var daoPtr);
-            if (hrItemObject != S_OK || daoPtr == IntPtr.Zero)
+            var hrItemObject = view.GetItemObject(SVGIO_SELECTION, ref dataObjectIid, out var dataObject);
+            if (hrItemObject != S_OK || dataObject == null)
                 return string.Empty;
 
-            var dataObject = (IDataObject)Marshal.GetObjectForIUnknown(daoPtr);
             try
             {
                 return ReadFirstFileFromDataObject(dataObject);
@@ -1680,11 +1685,17 @@ internal static class QuickLookNext
             return path;
 
         var link = new ShellLink();
-        ((IPersistFile)link).Load(path, 0);
-        var sb = new StringBuilder(MaxPath);
-        ((IShellLinkW)link).GetPath(sb, sb.Capacity, out _, 0);
-
-        return sb.Length == 0 ? path : sb.ToString();
+        try
+        {
+            ((IPersistFile)link).Load(path, 0);
+            var sb = new StringBuilder(MaxPath);
+            ((IShellLinkW)link).GetPath(sb, sb.Capacity, out _, 0);
+            return sb.Length == 0 ? path : sb.ToString();
+        }
+        finally
+        {
+            Marshal.ReleaseComObject(link);
+        }
     }
 
     // ---- helpers ----------------------------------------------------------
@@ -1889,7 +1900,7 @@ internal static class QuickLookNext
 
         [DispId(9), PreserveSig]
         int FindWindowSW(IntPtr pvarLoc, IntPtr pvarLocRoot, int swClass, out int phwnd,
-            int swfwOptions, out IntPtr ppdispOut);
+            int swfwOptions, [MarshalAs(UnmanagedType.IDispatch)] out object ppdispOut);
 
         [DispId(10), PreserveSig]
         int OnCreated(int lCookie, [In, MarshalAs(UnmanagedType.IUnknown)] object punk);
@@ -1901,7 +1912,7 @@ internal static class QuickLookNext
     [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     private interface IServiceProvider
     {
-        [PreserveSig] int QueryService(ref Guid guidService, ref Guid riid, out IntPtr ppvObject);
+        [PreserveSig] int QueryService(ref Guid guidService, ref Guid riid, out IShellBrowser ppvObject);
     }
 
     [ComImport, Guid("000214E2-0000-0000-C000-000000000046")]
@@ -1935,7 +1946,7 @@ internal static class QuickLookNext
         [PreserveSig]
         int SendControlMsg(uint id, uint uMsg, IntPtr wParam, IntPtr lParam, out IntPtr pret);
 
-        [PreserveSig] int QueryActiveShellView(out IntPtr ppshv);
+        [PreserveSig] int QueryActiveShellView(out IShellView ppshv);
 
         [PreserveSig] int OnViewWindowActive(IntPtr pshv);
 
@@ -1973,7 +1984,7 @@ internal static class QuickLookNext
 
         [PreserveSig] int SelectItem(IntPtr pidlItem, uint uFlags);
 
-        [PreserveSig] int GetItemObject(uint uItem, ref Guid riid, out IntPtr ppv);
+        [PreserveSig] int GetItemObject(uint uItem, ref Guid riid, out IDataObject ppv);
     }
 
     /// <summary>
@@ -1999,7 +2010,7 @@ internal static class QuickLookNext
 
         [PreserveSig] int GetParent(out IntPtr ppsi);
 
-        [PreserveSig] int GetDisplayName(int sigdnName, out IntPtr ppszName);
+        [PreserveSig] int GetDisplayName(int sigdnName, [MarshalAs(UnmanagedType.LPWStr)] out string ppszName);
 
         [PreserveSig] int GetAttributes(uint sfgaoMask, out uint psfgaoAttribs);
 

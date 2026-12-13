@@ -2,6 +2,10 @@
 
 > QuickLookNext Changelog starting from version `4.0.0`.
 
+## QuickLook-Next 7.2.8
+
+- 修复读取文件名、获取资源管理器和桌面选区、解析快捷方式时的原生内存与 COM 引用释放问题。
+
 ## QuickLook-Next 7.2.7
 
 - **中键预览**：修复资源管理器隐藏扩展名时，同一文件夹内同名不同类型的文件无法用中键预览的问题。
