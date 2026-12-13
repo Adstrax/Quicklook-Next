@@ -25,6 +25,19 @@ internal class PdfPageBitmapCacheTests
     private const long FileTicks = 638_000_000_000_000_000L;
     private const string FilePath = @"C:\documents\paper.pdf";
 
+    public void PrefetchProbeDoesNotDisplaceTheLastViewedPage()
+    {
+        var cache = new PdfPageBitmapCache(2, 4096, 2048);
+        void Add(int page) => cache.Add(FilePath, FileLength, FileTicks, page, 1d, 1d, Bitmap(10, 10));
+        Add(1);
+        Add(2);
+        var probe = cache.Find(FilePath, FileLength, FileTicks, 1, 1d, 1d, out _, touch: false);
+        Assert.True(probe != null, "prefetch can skip a cached page");
+        Add(3);
+        Assert.True(cache.Find(FilePath, FileLength, FileTicks, 2, 1d, 1d, out _) != null,
+            "the more recent page stays cached");
+    }
+
     public void ARevisitedPageIsServedFromTheCache()
     {
         var cache = Cache();

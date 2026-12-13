@@ -124,7 +124,8 @@ internal sealed class PdfPageBitmapCache
         int page,
         double factor,
         double scale,
-        out double usedFactor)
+        out double usedFactor,
+        bool touch = true)
     {
         usedFactor = double.NaN;
 
@@ -156,7 +157,9 @@ internal sealed class PdfPageBitmapCache
             if (best is null)
                 return null;
 
-            best.Used = ++_clock;
+            // A speculative lookup is not a visit to this page.
+            if (touch)
+                best.Used = ++_clock;
             usedFactor = best.Factor;
             return best.Image;
         }
