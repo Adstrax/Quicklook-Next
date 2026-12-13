@@ -376,7 +376,7 @@ public sealed class PluginManager
     /// - a match among the already loaded plugins - completes synchronously, so
     /// previews behave exactly as before.
     /// </summary>
-    internal async Task<IViewer> FindMatchAsync(string path)
+    internal async Task<IViewer> FindMatchAsync(string path, CancellationToken cancellation = default)
     {
         if (string.IsNullOrEmpty(path))
             return null;
@@ -384,7 +384,9 @@ public sealed class PluginManager
         var (matched, needsLazyExpansion) = MatchWithoutLazy(path);
 
         if (needsLazyExpansion)
-            matched = await Task.Run(() => ExpandLazyAndMatch(path)).ConfigureAwait(true);
+            matched = await Task.Run(() => ExpandLazyAndMatch(path, cancellation), cancellation).ConfigureAwait(true);
+
+        cancellation.ThrowIfCancellationRequested();
 
         return PrepareResult(matched);
     }
@@ -457,11 +459,12 @@ public sealed class PluginManager
     /// built-ins on demand and match against them. Runs under the match lock so
     /// a concurrent preview never observes a half-updated plugin list.
     /// </summary>
-    private IViewer ExpandLazyAndMatch(string path)
+    private IViewer ExpandLazyAndMatch(string path, CancellationToken cancellation = default)
     {
         lock (_matchLock)
         {
-            var lazy = MatchLazyPlugin(path);
+            cancellation.ThrowIfCancellationRequested();
+            var lazy = MatchLazyPlugin(path, cancellation);
 
             if (lazy != null)
             {
@@ -584,7 +587,7 @@ public sealed class PluginManager
     /// priority plugin wins (same semantics as eager loading). Everything
     /// loaded stays in LoadedPlugins, so later rare previews are instant.
     /// </summary>
-    private IViewer MatchLazyPlugin(string path)
+    private IViewer MatchLazyPlugin(string path, CancellationToken cancellation)
     {
         lock (_lazyLock)
         {
@@ -614,6 +617,7 @@ public sealed class PluginManager
             {
                 foreach (var name in hinted)
                 {
+                    cancellation.ThrowIfCancellationRequested();
                     var index = FindPendingIndex(name);
                     if (index < 0)
                         continue;
@@ -643,10 +647,14 @@ public sealed class PluginManager
             if (matched is null)
             {
                 while (_pendingLazy.Count > 0)
+                {
+                    cancellation.ThrowIfCancellationRequested();
                     LoadLazyPluginAt(0);
+                }
 
                 foreach (var plugin in LoadedPlugins)
                 {
+                    cancellation.ThrowIfCancellationRequested();
                     try
                     {
                         if (plugin.CanHandle(path))

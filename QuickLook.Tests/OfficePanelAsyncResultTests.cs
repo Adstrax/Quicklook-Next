@@ -16,6 +16,7 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 using QuickLook.Plugin.OfficeViewer;
+using QuickLook.Common.Plugin;
 using System;
 using System.IO;
 using System.Threading;
@@ -64,20 +65,22 @@ internal class OfficePanelAsyncResultTests
 
     public void TheNewestRequestSupersedesEveryOlderOne()
     {
-        var requests = new LatestOfficeContentRequest();
+        var requests = new LatestPreviewRequest();
         var first = requests.Begin();
         var second = requests.Begin();
 
+        Assert.True(first.IsCancellationRequested, "old background work is canceled");
         Assert.False(requests.IsCurrent(first), "the old worksheet or page is stale");
         Assert.True(requests.IsCurrent(second), "the newest selection remains current");
     }
 
     public void InvalidatingARequestRejectsTheOutstandingWork()
     {
-        var requests = new LatestOfficeContentRequest();
+        var requests = new LatestPreviewRequest();
         var pending = requests.Begin();
         requests.Invalidate();
 
+        Assert.True(pending.IsCancellationRequested, "closing cancels the worker");
         Assert.False(requests.IsCurrent(pending), "closing or quiescing retires pending work");
     }
 

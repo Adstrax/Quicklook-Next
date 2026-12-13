@@ -78,19 +78,3 @@ internal readonly record struct OfficePanelContentTaskResult(
             OfficeImageStore.Cleanup(Content.ImageFolder);
     }
 }
-
-/// <summary>
-/// Tracks the newest content request for one panel. Page and worksheet
-/// switches can overlap, and only the last selection is allowed to reach the
-/// WebView.
-/// </summary>
-internal sealed class LatestOfficeContentRequest
-{
-    private int _version;
-
-    internal int Begin() => Interlocked.Increment(ref _version);
-
-    internal bool IsCurrent(int version) => version == Volatile.Read(ref _version);
-
-    internal void Invalidate() => Interlocked.Increment(ref _version);
-}

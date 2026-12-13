@@ -16,6 +16,7 @@ using System.IO.Compression;
 using System.Linq;
 using System.Net;
 using System.Text;
+using System.Threading;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Xml.Linq;
@@ -56,8 +57,10 @@ internal static class DocxToHtml
     private static readonly XNamespace Wp =
         "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing";
 
-    internal static OfficePanelContent Convert(string path, string imageFolder, string imageHost)
+    internal static OfficePanelContent Convert(string path, string imageFolder, string imageHost,
+        CancellationToken cancellation = default)
     {
+        cancellation.ThrowIfCancellationRequested();
         try
         {
             using var archive = ZipFile.OpenRead(path);
@@ -112,6 +115,7 @@ internal static class DocxToHtml
             var tocRows = new List<(int Index, OfficeTocRow Row)>();
             for (var i = 0; i < paragraphs.Count; i++)
             {
+                cancellation.ThrowIfCancellationRequested();
                 var properties = paragraphs[i].Element(W + "pPr");
                 var styleId = (string)properties?.Element(W + "pStyle")?.Attribute(W + "val");
                 var styleName = styleId is not null && paragraphStyles.TryGetValue(styleId, out var style)
@@ -201,7 +205,10 @@ internal static class DocxToHtml
                 // whose content happens to be short.
                 var index = 0;
                 foreach (var node in blocks)
+                {
+                    cancellation.ThrowIfCancellationRequested();
                     RenderBlock(node, node.Name == W + "p" ? index++ : -1);
+                }
 
                 FlushListBuffer();
             }
@@ -227,6 +234,10 @@ internal static class DocxToHtml
                 Navigation = outline,
                 ImageFolder = imageFolder,
             };
+        }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception e)
         {

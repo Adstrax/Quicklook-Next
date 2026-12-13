@@ -35,7 +35,7 @@ public class ViewWindowManager : IDisposable
     private static ViewWindowManager _instance;
 
     private string _invokedPath = string.Empty;
-    private long _previewRequestVersion;
+    private readonly LatestPreviewRequest _requests = new();
     private readonly PreviewSwitchCadence _switchCadence = new();
     private ViewerWindow _viewerWindow;
 
@@ -137,6 +137,7 @@ public class ViewWindowManager : IDisposable
 
     public void Dispose()
     {
+        _requests.Invalidate();
         foreach (var preview in _detachedPreviews.ToArray())
             preview.Dispose();
         _detachedPreviews.Clear();
@@ -336,7 +337,7 @@ public class ViewWindowManager : IDisposable
             : 0;
 
         _invokedPath = path;
-        var requestVersion = ++_previewRequestVersion;
+        var request = _requests.Begin();
 
         RunFocusMonitor();
 
@@ -344,7 +345,7 @@ public class ViewWindowManager : IDisposable
         // preview of a format handled by a rarely-used built-in). FindMatchAsync
         // moves that work to the thread pool; the common case still completes
         // synchronously, so nothing about a normal preview changes.
-        _ = BeginShowAsync(path, requestVersion, settleDelayMs);
+        _ = BeginShowAsync(path, request, settleDelayMs);
     }
 
     /// <summary>
@@ -352,40 +353,37 @@ public class ViewWindowManager : IDisposable
     /// preview. A request that was superseded while the plugin search ran is
     /// dropped, and a failing search is reported like a failing plugin.
     /// </summary>
-    private async Task BeginShowAsync(string path, long requestVersion, int settleDelayMs = 0)
+    private async Task BeginShowAsync(string path, CancellationToken request, int settleDelayMs = 0)
     {
-        if (settleDelayMs > 0)
-        {
-            // Let a burst finish before paying for plugin matching and Prepare. A newer request
-            // bumps the version, so this one returns below without loading its intermediate file.
-            await Task.Delay(settleDelayMs).ConfigureAwait(true);
-
-            if (requestVersion != _previewRequestVersion || _invokedPath != path)
-                return;
-        }
-
         IViewer matchedPlugin;
-
         try
         {
-            matchedPlugin = await PluginManager.GetInstance().FindMatchAsync(path).ConfigureAwait(true);
+            if (settleDelayMs > 0)
+                await Task.Delay(settleDelayMs, request).ConfigureAwait(true);
+
+            request.ThrowIfCancellationRequested();
+            matchedPlugin = await PluginManager.GetInstance().FindMatchAsync(path, request).ConfigureAwait(true);
+        }
+        catch (OperationCanceledException) when (request.IsCancellationRequested)
+        {
+            return;
         }
         catch (Exception e)
         {
             ProcessHelper.WriteLog(e.ToString());
-            CurrentPluginFailed(path, ExceptionDispatchInfo.Capture(e), requestVersion);
+            CurrentPluginFailed(path, ExceptionDispatchInfo.Capture(e), request);
             return;
         }
 
         // A newer preview request (or a close) superseded this one while the
         // search was running on the thread pool.
-        if (requestVersion != _previewRequestVersion || _invokedPath != path)
+        if (!_requests.IsCurrent(request) || _invokedPath != path)
             return;
 
         App.RecordPreviewPhase("matched", path);
         try
         {
-            BeginShowNewWindow(path, matchedPlugin, requestVersion);
+            BeginShowNewWindow(path, matchedPlugin, request);
         }
         catch (Exception e)
         {
@@ -397,7 +395,7 @@ public class ViewWindowManager : IDisposable
             ProcessHelper.WriteLog(e.ToString());
             try
             {
-                CurrentPluginFailed(path, ExceptionDispatchInfo.Capture(e), requestVersion);
+                CurrentPluginFailed(path, ExceptionDispatchInfo.Capture(e), request);
             }
             catch (Exception fallback)
             {
@@ -441,8 +439,8 @@ public class ViewWindowManager : IDisposable
             pluginManager.EnsurePluginReady(matchedPlugin);
             EnsureViewerWindow().QuiescePreview();
             _invokedPath = path;
-            var requestVersion = ++_previewRequestVersion;
-            BeginShowNewWindow(path, matchedPlugin, requestVersion);
+            var request = _requests.Begin();
+            BeginShowNewWindow(path, matchedPlugin, request);
         }
     }
 
@@ -509,8 +507,8 @@ public class ViewWindowManager : IDisposable
         Helpers.PreviewWarmUp.NotePreviewRequested();
 
         window.QuiescePreview();
-        var requestVersion = ++_previewRequestVersion;
-        _ = BeginShowAsync(_invokedPath, requestVersion);
+        var request = _requests.Begin();
+        _ = BeginShowAsync(_invokedPath, request);
     }
 
     public void ToggleFullscreen()
@@ -529,9 +527,9 @@ public class ViewWindowManager : IDisposable
         window.ToggleFullscreen();
     }
 
-    private void BeginShowNewWindow(string path, IViewer matchedPlugin, long requestVersion)
+    private void BeginShowNewWindow(string path, IViewer matchedPlugin, CancellationToken request)
     {
-        if (requestVersion != _previewRequestVersion || _invokedPath != path)
+        if (!_requests.IsCurrent(request) || _invokedPath != path)
             return;
 
         // This is the last authoritative "show" point, including the default-plugin
@@ -569,12 +567,12 @@ public class ViewWindowManager : IDisposable
         EnsureViewerWindow().UnloadPlugin();
 
         _viewerWindow.BeginShow(matchedPlugin, path,
-            (failedPath, exception) => CurrentPluginFailed(failedPath, exception, requestVersion));
+            (failedPath, exception) => CurrentPluginFailed(failedPath, exception, request));
     }
 
-    private void CurrentPluginFailed(string path, ExceptionDispatchInfo e, long requestVersion)
+    private void CurrentPluginFailed(string path, ExceptionDispatchInfo e, CancellationToken request)
     {
-        if (requestVersion != _previewRequestVersion || _invokedPath != path)
+        if (!_requests.IsCurrent(request) || _invokedPath != path)
             return;
 
         var plugin = _viewerWindow.Plugin?.GetType();
@@ -591,7 +589,7 @@ public class ViewWindowManager : IDisposable
         if (plugin != PluginManager.GetInstance().DefaultPlugin.GetType())
         {
             _invokedPath = path;
-            BeginShowNewWindow(path, PluginManager.GetInstance().DefaultPlugin, requestVersion);
+            BeginShowNewWindow(path, PluginManager.GetInstance().DefaultPlugin, _requests.Begin());
         }
         else
             e.Throw();
@@ -615,6 +613,7 @@ private void InitNewViewerWindow()
         // toggle state must be tracked via _invokedPath; reset it when the
         // window closes so the next Space reopens the preview instead of
         // "closing" the off-screen warm window again.
+        _requests.Invalidate();
         _invokedPath = string.Empty;
         StopFocusMonitor();
 

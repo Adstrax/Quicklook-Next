@@ -40,8 +40,28 @@ internal static class OfficePanelCache
         new(MaxEntries, MaxBytes, EstimateSize, MaxSingleBytes, OnEvicted);
 
     private static readonly object PendingSync = new();
-    private static readonly Dictionary<string, TaskCompletionSource<OfficePanelContent>> Pending =
+    private static readonly Dictionary<string, PendingBuild> Pending =
         new(StringComparer.OrdinalIgnoreCase);
+
+    private sealed class PendingBuild
+    {
+        internal readonly TaskCompletionSource<OfficePanelContent> Completion =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal readonly CancellationTokenSource Stop = new();
+        internal int Consumers;
+        internal int Readers;
+        internal string SharedFolder;
+
+        internal void ReleaseReader()
+        {
+            lock (PendingSync)
+            {
+                if (--Readers != 0)
+                    return;
+            }
+            OfficeImageStore.Cleanup(SharedFolder);
+        }
+    }
 
     private static int _waiting;
 
@@ -63,6 +83,16 @@ internal static class OfficePanelCache
         string path,
         Func<string, OfficePanelContent> build)
     {
+        ArgumentNullException.ThrowIfNull(build);
+        return Get(path, (folder, _) => build(folder), CancellationToken.None);
+    }
+
+    internal static OfficePanelContent Get(
+        string path,
+        Func<string, CancellationToken, OfficePanelContent> build,
+        CancellationToken cancellation)
+    {
+        cancellation.ThrowIfCancellationRequested();
         if (string.IsNullOrEmpty(path))
             throw new ArgumentNullException(nameof(path));
         if (build is null)
@@ -75,11 +105,11 @@ internal static class OfficePanelCache
         }
         catch
         {
-            return BuildUncached(path, build);
+            return BuildUncached(path, folder => build(folder, cancellation));
         }
 
         if (!FileCacheStamp.TryCapture(fullPath, out var stamp))
-            return BuildUncached(fullPath, build);
+            return BuildUncached(fullPath, folder => build(folder, cancellation));
 
         if (Cache.TryGet(fullPath, stamp, out var cached))
         {
@@ -92,37 +122,52 @@ internal static class OfficePanelCache
 
         var pendingKey =
             $"{fullPath}\n{stamp.Length}\n{stamp.LastWriteTimeUtcTicks}";
-        TaskCompletionSource<OfficePanelContent> completion;
+        PendingBuild pending;
         var leader = false;
 
         lock (PendingSync)
         {
-            if (!Pending.TryGetValue(pendingKey, out completion))
+            if (!Pending.TryGetValue(pendingKey, out pending))
             {
-                completion = new TaskCompletionSource<OfficePanelContent>(
-                    TaskCreationOptions.RunContinuationsAsynchronously);
-                Pending[pendingKey] = completion;
+                pending = new PendingBuild();
+                Pending[pendingKey] = pending;
                 leader = true;
             }
+            pending.Consumers++;
+            if (!leader)
+                pending.Readers++;
         }
+
+        var completion = pending.Completion;
+        // Leaving one panel must not cancel another panel's copy of this document.
+        using var registration = cancellation.Register(() =>
+        {
+            lock (PendingSync)
+            {
+                if (--pending.Consumers != 0 || completion.Task.IsCompleted)
+                    return;
+                if (Pending.GetValueOrDefault(pendingKey) == pending)
+                    Pending.Remove(pendingKey);
+                pending.Stop.Cancel();
+            }
+        });
 
         if (!leader)
         {
             Interlocked.Increment(ref _waiting);
             try
             {
-                var shared = completion.Task.GetAwaiter().GetResult();
+                var shared = completion.Task.WaitAsync(cancellation).GetAwaiter().GetResult();
+                cancellation.ThrowIfCancellationRequested();
                 if (shared is null)
                     return null;
 
-                // The leader keeps the folder it parsed into. Joining callers
-                // must not hand the same directory to a second panel: the first
-                // panel to close would delete the other panel's pictures.
-                return CopyForPanel(shared) ?? BuildUncached(fullPath, build);
+                return CopyForPanel(shared) ?? BuildUncached(fullPath, folder => build(folder, cancellation));
             }
             finally
             {
                 Interlocked.Decrement(ref _waiting);
+                pending.ReleaseReader();
             }
         }
 
@@ -132,7 +177,9 @@ internal static class OfficePanelCache
             OfficePanelContent content;
             try
             {
-                content = build(folder);
+                pending.Stop.Token.ThrowIfCancellationRequested();
+                content = build(folder, pending.Stop.Token);
+                pending.Stop.Token.ThrowIfCancellationRequested();
             }
             catch
             {
@@ -148,8 +195,38 @@ internal static class OfficePanelCache
             }
 
             Publish(fullPath, stamp, content);
+            // Close admission before handing the result to a panel. Readers keep
+            // the original until they finish copying, even if the leader closes.
+            bool shared;
+            lock (PendingSync)
+            {
+                if (Pending.GetValueOrDefault(pendingKey) == pending)
+                    Pending.Remove(pendingKey);
+                shared = pending.Readers > 0;
+                if (shared)
+                {
+                    pending.Readers++;
+                    pending.SharedFolder = folder;
+                }
+            }
             completion.TrySetResult(content);
-            return content;
+            if (!shared)
+                return content;
+
+            try
+            {
+                cancellation.ThrowIfCancellationRequested();
+                return CopyForPanel(content) ?? BuildUncached(fullPath, folder => build(folder, cancellation));
+            }
+            finally
+            {
+                pending.ReleaseReader();
+            }
+        }
+        catch (OperationCanceledException) when (pending.Stop.IsCancellationRequested)
+        {
+            completion.TrySetCanceled(cancellation);
+            throw new OperationCanceledException(cancellation);
         }
         catch (Exception e)
         {
@@ -159,7 +236,11 @@ internal static class OfficePanelCache
         finally
         {
             lock (PendingSync)
-                Pending.Remove(pendingKey);
+            {
+                if (Pending.GetValueOrDefault(pendingKey) == pending)
+                    Pending.Remove(pendingKey);
+                pending.Stop.Dispose();
+            }
         }
     }
 

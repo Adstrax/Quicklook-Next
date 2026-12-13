@@ -58,8 +58,10 @@ internal static class PptxToHtml
     private static readonly XNamespace Rel =
         "http://schemas.openxmlformats.org/package/2006/relationships";
 
-    internal static OfficePanelContent Convert(string path, string imageFolder, string imageHost)
+    internal static OfficePanelContent Convert(string path, string imageFolder, string imageHost,
+        CancellationToken cancellation = default)
     {
+        cancellation.ThrowIfCancellationRequested();
         try
         {
             using var archive = ZipFile.OpenRead(path);
@@ -89,6 +91,7 @@ internal static class PptxToHtml
             {
                 foreach (var sldId in sldIdLst.Elements(P + "sldId"))
                 {
+                    cancellation.ThrowIfCancellationRequested();
                     if (++count > MaxSlides)
                         break;
 
@@ -149,6 +152,10 @@ internal static class PptxToHtml
                 Navigation = outline,
                 ImageFolder = imageFolder,
             };
+        }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception e)
         {

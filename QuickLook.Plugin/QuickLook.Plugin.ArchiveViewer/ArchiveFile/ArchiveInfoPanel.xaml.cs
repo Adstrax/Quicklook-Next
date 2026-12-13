@@ -101,14 +101,30 @@ public partial class ArchiveInfoPanel : UserControl, IDisposable, INotifyPropert
         }
     }
 
+    internal void Quiesce()
+    {
+        if (_disposed)
+            return;
+
+        _disposed = true;
+        _selectionPreviewTimer.Stop();
+        _pendingSelectionPreview = null;
+        var archiveLoad = Interlocked.Exchange(ref _archiveLoadCancellation, null);
+        if (archiveLoad != null)
+        {
+            archiveLoad.Cancel();
+            archiveLoad.Dispose();
+        }
+        CancelPendingEmbeddedPreview();
+        StopCurrentPreview(deleteTemporary: false);
+        if (_embeddedPreview is IPreviewQuiesce active)
+            active.Quiesce();
+    }
+
     public void Dispose()
     {
         GC.SuppressFinalize(this);
-
-        _disposed = true;
-
-        var archiveLoad = Interlocked.Exchange(ref _archiveLoadCancellation, null);
-        archiveLoad?.Cancel();
+        Quiesce();
 
         fileListView.PreviewRequested -= FileListView_PreviewRequested;
         fileListView.SelectionPreviewRequested -= FileListView_SelectionPreviewRequested;
@@ -224,7 +240,8 @@ public partial class ArchiveInfoPanel : UserControl, IDisposable, INotifyPropert
                 return;
             }
 
-            await session.StartAsync();
+            using (cancellation.Token.Register(session.Dispose))
+                await session.StartAsync();
 
             if (_disposed || version != _embeddedPreviewVersion ||
                 !ReferenceEquals(_embeddedPreviewCancellation, cancellation))
@@ -356,7 +373,6 @@ public partial class ArchiveInfoPanel : UserControl, IDisposable, INotifyPropert
         var cancellation = _embeddedPreviewCancellation;
         _embeddedPreviewCancellation = null;
         cancellation?.Cancel();
-        cancellation?.Dispose();
     }
 
     private void StopEmbeddedPreview()
@@ -481,7 +497,6 @@ public partial class ArchiveInfoPanel : UserControl, IDisposable, INotifyPropert
         var cancellation = _previewCancellation;
         _previewCancellation = null;
         cancellation?.Cancel();
-        cancellation?.Dispose();
 
         if (deleteTemporary)
             DeleteCurrentTemporaryDirectory();
@@ -555,19 +570,20 @@ public partial class ArchiveInfoPanel : UserControl, IDisposable, INotifyPropert
     {
         var cancellation = new CancellationTokenSource();
         _archiveLoadCancellation = cancellation;
-        _ = Task.Run(() => LoadArchiveInBackground(path, cancellation));
+        var token = cancellation.Token;
+        _ = Task.Run(() => LoadArchiveInBackground(path, cancellation, token));
     }
 
-    private void LoadArchiveInBackground(string path, CancellationTokenSource cancellation)
+    private void LoadArchiveInBackground(string path, CancellationTokenSource cancellation, CancellationToken token)
     {
         try
         {
-            LoadArchiveCore(path, cancellation.Token);
+            LoadArchiveCore(path, token);
         }
         finally
         {
-            Interlocked.CompareExchange(ref _archiveLoadCancellation, null, cancellation);
-            cancellation.Dispose();
+            if (Interlocked.CompareExchange(ref _archiveLoadCancellation, null, cancellation) == cancellation)
+                cancellation.Dispose();
         }
     }
 

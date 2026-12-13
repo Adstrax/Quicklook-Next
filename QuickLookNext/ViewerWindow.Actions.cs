@@ -480,9 +480,6 @@ public partial class ViewerWindow
         QuiescePreview();
         StopBusyIndicatorDelay();
 
-        // Anything queued by the preview being replaced is no longer allowed to render.
-        _showGate.Invalidate();
-
         // The focused element will not processed by GC: https://stackoverflow.com/questions/30848939/memory-leak-due-to-window-efectivevalues-retention
         FocusManager.SetFocusedElement(this, null);
         Keyboard.DefaultRestoreFocusMode =
@@ -535,6 +532,8 @@ public partial class ViewerWindow
     /// </summary>
     internal void QuiescePreview()
     {
+        // Retire posted View calls before waiting for the next plugin to load.
+        _showGate.Invalidate();
         var plugin = Plugin;
         if (plugin == null)
             return;

@@ -31,9 +31,9 @@ public sealed class PresentationPanel : OfficePanelBase
         RenderFailureFallback = renderFailureFallback;
 
         // v6.1.2: reuse the parsed deck and its slide pictures across side-button switches.
-        NavigateAsync(() => OfficePanelCache.Get(
+        NavigateAsync(request => OfficePanelCache.Get(
             path,
-            folder => PptxToHtml.Convert(path, folder, ImageHost)));
+            (folder, sharedToken) => PptxToHtml.Convert(path, folder, ImageHost, sharedToken), request));
     }
 
     protected override void OnNavigationSelected(int index)

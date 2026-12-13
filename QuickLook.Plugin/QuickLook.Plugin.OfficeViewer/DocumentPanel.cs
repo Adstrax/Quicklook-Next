@@ -23,8 +23,8 @@ public sealed class DocumentPanel : OfficePanelBase, QuickLook.Common.Plugin.IFu
         // document no longer has to fit in one HTML string (NavigateToString stops at 2 MB).
         // v6.1.2: an unchanged document reuses its parsed page and images when the user comes back
         // to it; the cache hands the panel its own copy, so normal disposal still applies.
-        NavigateAsync(() => OfficePanelCache.Get(
+        NavigateAsync(request => OfficePanelCache.Get(
             path,
-            folder => DocxToHtml.Convert(path, folder, ImageHost)));
+            (folder, sharedToken) => DocxToHtml.Convert(path, folder, ImageHost, sharedToken), request));
     }
 }

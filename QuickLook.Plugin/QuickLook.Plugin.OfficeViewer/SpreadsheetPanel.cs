@@ -18,6 +18,7 @@ using System.Net;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Windows.Controls;
 using System.Xml;
 using System.Xml.Linq;
@@ -57,7 +58,6 @@ public sealed class SpreadsheetPanel : OfficePanelBase, QuickLook.Common.Plugin.
 
     private readonly string _path;
     private readonly List<SheetInfo> _sheets;
-    private readonly string _imageFolder = OfficeImageStore.CreateFolder();
     private string _sheet;
     private int _start;
 
@@ -181,9 +181,20 @@ public sealed class SpreadsheetPanel : OfficePanelBase, QuickLook.Common.Plugin.
         var sheet = _sheet;
         var start = _start;
         var sheets = _sheets;
-        var imageFolder = _imageFolder;
-
-        NavigateAsync(() => BuildContent(path, sheet, start, sheets, imageFolder, ImageHost));
+        NavigateAsync(token =>
+        {
+            // Each page owns its pictures. A stale page can be discarded independently.
+            var folder = OfficeImageStore.CreateFolder();
+            try
+            {
+                return BuildContent(path, sheet, start, sheets, folder, ImageHost, token);
+            }
+            catch
+            {
+                OfficeImageStore.Cleanup(folder);
+                throw;
+            }
+        });
     }
 
     internal static OfficePanelContent BuildContent(
@@ -192,9 +203,12 @@ public sealed class SpreadsheetPanel : OfficePanelBase, QuickLook.Common.Plugin.
         int start,
         IReadOnlyList<SheetInfo> sheets,
         string imageFolder = null,
-        string imageHost = null)
+        string imageHost = null,
+        CancellationToken cancellation = default)
     {
-        var page = ReadRows(path, sheet, start, imageFolder, imageHost, out var error);
+        cancellation.ThrowIfCancellationRequested();
+        var page = ReadRows(path, sheet, start, imageFolder, imageHost, cancellation, out var error);
+        cancellation.ThrowIfCancellationRequested();
         if (page is null)
         {
             var detail = OfficeFailureDetails.Describe(error);
@@ -706,6 +720,7 @@ public sealed class SpreadsheetPanel : OfficePanelBase, QuickLook.Common.Plugin.
         int start,
         string imageFolder,
         string imageHost,
+        CancellationToken cancellation,
         out Exception error)
     {
         error = null;
@@ -717,15 +732,21 @@ public sealed class SpreadsheetPanel : OfficePanelBase, QuickLook.Common.Plugin.
                 start + 1,
                 start + WindowRows,
                 imageFolder,
-                imageHost);
+                imageHost,
+                cancellation);
+            cancellation.ThrowIfCancellationRequested();
             var result = new List<SpreadsheetRow>();
             var query = string.IsNullOrEmpty(sheet)
                 ? MiniExcel.Query(path, useHeaderRow: false)
                 : MiniExcel.Query(path, useHeaderRow: false, sheetName: sheet);
 
             var offset = 0;
-            foreach (var row in query.Skip(start).Take(WindowRows))
+            var skipped = 0;
+            foreach (var row in query.Take((int)Math.Min(int.MaxValue, (long)start + WindowRows)))
             {
+                cancellation.ThrowIfCancellationRequested();
+                if (skipped++ < start)
+                    continue;
                 var rowNumber = start + offset + 1;
                 if (metadata.HiddenRows.Contains(rowNumber))
                 {
@@ -805,7 +826,7 @@ public sealed class SpreadsheetPanel : OfficePanelBase, QuickLook.Common.Plugin.
                 metadata.ShowGridLines,
                 metadata.Drawings);
         }
-        catch (Exception e)
+        catch (Exception e) when (e is not OperationCanceledException)
         {
             Debug.WriteLine(e);
             error = e;
@@ -945,7 +966,8 @@ public sealed class SpreadsheetPanel : OfficePanelBase, QuickLook.Common.Plugin.
         int firstRow,
         int lastRow,
         string imageFolder,
-        string imageHost)
+        string imageHost,
+        CancellationToken cancellation)
     {
         var merged = new List<MergedRange>();
         var formulas = new Dictionary<(int Row, int Column), string>();
@@ -983,6 +1005,7 @@ public sealed class SpreadsheetPanel : OfficePanelBase, QuickLook.Common.Plugin.
             using var reader = XmlReader.Create(stream, settings);
             while (reader.Read())
             {
+                cancellation.ThrowIfCancellationRequested();
                 if (reader.NodeType != XmlNodeType.Element)
                     continue;
 
@@ -1104,7 +1127,7 @@ public sealed class SpreadsheetPanel : OfficePanelBase, QuickLook.Common.Plugin.
                 firstRow,
                 lastRow));
         }
-        catch (Exception e)
+        catch (Exception e) when (e is not OperationCanceledException)
         {
             // Metadata is an enhancement. MiniExcel remains the source of
             // truth for the cell values, so a malformed optional part should

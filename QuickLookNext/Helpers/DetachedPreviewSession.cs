@@ -12,6 +12,7 @@ using QuickLook.Common.Plugin;
 using System;
 using System.IO;
 using System.Runtime.ExceptionServices;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Interop;
@@ -28,7 +29,7 @@ internal sealed class DetachedPreviewSession : IDetachedPreviewSession
     private readonly Window _owner;
     private readonly ViewWindowManager _manager;
     private readonly ViewerWindow _viewer;
-    private long _showVersion;
+    private readonly LatestPreviewRequest _requests = new();
     private string _currentPath;
     private bool _closed;
     private bool _disposed;
@@ -87,13 +88,17 @@ internal sealed class DetachedPreviewSession : IDetachedPreviewSession
             return;
         }
 
-        var version = ++_showVersion;
+        var request = _requests.Begin();
         IViewer plugin;
         try
         {
             plugin = await PluginManager.GetInstance()
-                .FindMatchAsync(path)
+                .FindMatchAsync(path, request)
                 .ConfigureAwait(true);
+        }
+        catch (OperationCanceledException) when (request.IsCancellationRequested)
+        {
+            return;
         }
         catch (Exception e)
         {
@@ -101,7 +106,7 @@ internal sealed class DetachedPreviewSession : IDetachedPreviewSession
             throw;
         }
 
-        if (_disposed || _closed || version != _showVersion)
+        if (_disposed || _closed || !_requests.IsCurrent(request))
         {
             CleanupUnusedPlugin(plugin);
             return;
@@ -117,7 +122,7 @@ internal sealed class DetachedPreviewSession : IDetachedPreviewSession
             _viewer.BeginShow(
                 plugin,
                 path,
-                (failedPath, error) => ShowFailed(failedPath, error, version));
+                (failedPath, error) => ShowFailed(failedPath, error, request));
         }
         catch
         {
@@ -150,7 +155,7 @@ internal sealed class DetachedPreviewSession : IDetachedPreviewSession
             return;
 
         _disposed = true;
-        ++_showVersion;
+        _requests.Invalidate();
         _owner.Closed -= Owner_Closed;
         _viewer.Closed -= Viewer_Closed;
         _manager.UnregisterDetachedPreview(this);
@@ -165,10 +170,10 @@ internal sealed class DetachedPreviewSession : IDetachedPreviewSession
     private void ShowFailed(
         string failedPath,
         ExceptionDispatchInfo error,
-        long version)
+        CancellationToken request)
     {
         if (_disposed || _closed ||
-            version != _showVersion ||
+            !_requests.IsCurrent(request) ||
             !string.Equals(_currentPath, failedPath, StringComparison.OrdinalIgnoreCase))
         {
             return;
@@ -187,7 +192,7 @@ internal sealed class DetachedPreviewSession : IDetachedPreviewSession
                     defaultPlugin,
                     failedPath,
                     (fallbackPath, fallbackError) =>
-                        CloseAfterFailure(fallbackPath, fallbackError, version));
+                        CloseAfterFailure(fallbackPath, fallbackError, request));
                 return;
             }
             catch (Exception fallbackException)
@@ -204,9 +209,9 @@ internal sealed class DetachedPreviewSession : IDetachedPreviewSession
     private void CloseAfterFailure(
         string failedPath,
         ExceptionDispatchInfo error,
-        long version)
+        CancellationToken request)
     {
-        if (_disposed || _closed || version != _showVersion)
+        if (_disposed || _closed || !_requests.IsCurrent(request))
             return;
 
         ProcessHelper.WriteLog(error.SourceException.ToString());
@@ -250,7 +255,7 @@ internal sealed class DetachedPreviewSession : IDetachedPreviewSession
             return;
 
         _closed = true;
-        ++_showVersion;
+        _requests.Invalidate();
         _owner.Closed -= Owner_Closed;
         _viewer.Closed -= Viewer_Closed;
         _manager.UnregisterDetachedPreview(this);

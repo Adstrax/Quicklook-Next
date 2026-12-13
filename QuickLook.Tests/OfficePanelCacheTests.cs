@@ -281,6 +281,70 @@ internal class OfficePanelCacheTests : SettingsFixture
         }
     }
 
+    public void CancelingTheLastReaderStopsTheParseAndAllowsRetry()
+    {
+        var path = Path.Combine(Root, "retry.docx");
+        File.WriteAllText(path, "sample");
+        using var request = new CancellationTokenSource();
+        string abandoned = null;
+        try
+        {
+            OfficePanelCache.Get(path, (folder, token) =>
+            {
+                abandoned = folder;
+                request.Cancel();
+                token.ThrowIfCancellationRequested();
+                throw new InvalidOperationException("the parser kept running");
+            }, request.Token);
+            throw new InvalidOperationException("expected cancellation");
+        }
+        catch (OperationCanceledException e)
+        {
+            Assert.True(e.CancellationToken == request.Token, "the owning request receives cancellation");
+        }
+        Assert.False(Directory.Exists(abandoned), "abandoned pictures are removed");
+        var retry = OfficePanelCache.Get(path, Content);
+        OfficeImageStore.Cleanup(retry.ImageFolder);
+    }
+
+    public void CancelingTheFirstPanelKeepsAnotherPanelsPicturesAlive()
+    {
+        var path = Path.Combine(Root, "joined.pptx");
+        File.WriteAllText(path, "sample");
+        using var first = new CancellationTokenSource();
+        using var entered = new ManualResetEventSlim();
+        using var resume = new ManualResetEventSlim();
+        var calls = 0;
+        OfficePanelContent Build(string folder, CancellationToken token)
+        {
+            Interlocked.Increment(ref calls);
+            entered.Set();
+            Assert.True(resume.Wait(TimeSpan.FromSeconds(5)), "release parser");
+            token.ThrowIfCancellationRequested();
+            File.WriteAllText(Path.Combine(folder, "slide.png"), "picture");
+            return Content(folder);
+        }
+
+        var leader = Task.Run(() => OfficePanelCache.Get(path, Build, first.Token), first.Token);
+        Assert.True(entered.Wait(TimeSpan.FromSeconds(2)), "leader entered the parser");
+        var reader = Task.Run(() => OfficePanelCache.Get(path, Build, CancellationToken.None));
+        Assert.True(SpinWait.SpinUntil(() => OfficePanelCache.WaitingCountForTests > 0, 3000), "reader joined");
+        first.Cancel();
+        resume.Set();
+        var result = reader.GetAwaiter().GetResult();
+        try
+        {
+            Assert.True(SpinWait.SpinUntil(() => leader.IsCompleted, 3000) && leader.IsCanceled,
+                "the first request was canceled");
+            Assert.Equal(1, calls, "the second panel reuses the parse");
+            Assert.True(File.Exists(Path.Combine(result.ImageFolder, "slide.png")), "pictures remain readable");
+        }
+        finally
+        {
+            OfficeImageStore.Cleanup(result.ImageFolder);
+        }
+    }
+
     private static OfficePanelContent Content(string folder) => new()
     {
         Html = "page",

@@ -1,6 +1,6 @@
 # Local test builds
 
-Handle routine, reversible fixes and verification autonomously. After each completed improvement, build and deliver a runnable local Beta. Use the planned target version (currently 7.2.9 until superseded) and increment the Beta sequence from the most recently delivered local build for that target, starting at 1. Check local Git tags and the executable version before numbering. Reuse Build/Release/QuickLook-Next.exe and its runtime files for every local Beta.
+Handle routine, reversible fixes and verification autonomously. After each completed improvement, build and deliver a runnable local Beta. Use the target version from the current development phase and increment the Beta sequence from the most recently delivered local build for that target, starting at 1. Check local Git tags and the executable version before numbering. Reuse Build/Release/QuickLook-Next.exe and its runtime files for every local Beta.
 
 Set QL_BUILD_VERSION to <target>-Beta-<number> and run Scripts/update-version.ps1 and build.ps1. Run the Release test suite and verify the compiled product version. Keep Version.txt at the last stable release.
 

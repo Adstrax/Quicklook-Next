@@ -13,6 +13,7 @@ using QuickLook.Plugin.Shared;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
@@ -45,7 +46,7 @@ public abstract class OfficePanelBase : UserControl, IDisposable
     private bool _waitingForFirstFrame;
     private readonly System.Drawing.Color _pageColour;
     private readonly string _pageHex;
-    private readonly LatestOfficeContentRequest _contentRequests = new();
+    private readonly LatestPreviewRequest _contentRequests = new();
     private EventHandler<CoreWebView2WebMessageReceivedEventArgs> _messageHandler;
     private string _imageFolder;
     private bool _quiesced;
@@ -267,7 +268,7 @@ public abstract class OfficePanelBase : UserControl, IDisposable
     /// which is what keeps the sheet that is already on screen up until the page can paint (see
     /// OfficeImageStore.SaveHtml). Falls back to the string hand-over when the file cannot be written.
     /// </summary>
-    private void NavigatePage(string html)
+    private void NavigatePage(string html, CancellationToken request)
     {
         // A page that carries no pictures (the spreadsheet) arrives without a folder of its own; one is made
         // here so that page still gets the document navigation, which is what keeps the black band away.
@@ -277,20 +278,20 @@ public abstract class OfficePanelBase : UserControl, IDisposable
         var name = OfficeImageStore.SaveHtml(_imageFolder, html);
         if (name is null)
         {
-            Navigate(html);
+            _ = NavigateWhenReadyAsync(html, null, request);
             return;
         }
 
-        _ = NavigateWhenReadyAsync(null, $"https://{ImageHost}/{name}");
+        _ = NavigateWhenReadyAsync(null, $"https://{ImageHost}/{name}", request);
     }
 
-    private async Task NavigateWhenReadyAsync(string html, string url)
+    private async Task NavigateWhenReadyAsync(string html, string url, CancellationToken request = default)
     {
         const int attempts = 3;
 
         for (var attempt = 1; attempt <= attempts; attempt++)
         {
-            if (_disposed || _quiesced)
+            if (_disposed || _quiesced || request.IsCancellationRequested)
                 return;
 
             try
@@ -299,6 +300,8 @@ public abstract class OfficePanelBase : UserControl, IDisposable
             }
             catch (Exception e)
             {
+                if (request.IsCancellationRequested)
+                    return;
                 ProcessHelper.WriteLog(
                     $"[OfficePanel] CoreWebView2 init failed (attempt {attempt}/{attempts}): {e.GetBaseException().Message}");
 
@@ -308,7 +311,7 @@ public abstract class OfficePanelBase : UserControl, IDisposable
                     return;
                 }
 
-                if (_disposed || _quiesced)
+                if (_disposed || _quiesced || request.IsCancellationRequested)
                     return;
 
                 // v3.36.0: restart our Chromium process group before retrying.
@@ -318,7 +321,7 @@ public abstract class OfficePanelBase : UserControl, IDisposable
                 continue;
             }
 
-            if (_disposed || _quiesced)
+            if (_disposed || _quiesced || request.IsCancellationRequested)
                 return;
 
             // v5.7.1: the sheet goes down first, and this waits for it, because the order between the two is
@@ -327,13 +330,13 @@ public abstract class OfficePanelBase : UserControl, IDisposable
             if (!DockNavigation)
                 await Dispatcher.InvokeAsync(LaySheetAsync).Task.Unwrap();
 
-            if (_disposed || _quiesced)
+            if (_disposed || _quiesced || request.IsCancellationRequested)
                 return;
 
             // Touching CoreWebView2 requires the UI thread.
             await Dispatcher.InvokeAsync(() =>
             {
-                if (_disposed || _quiesced || _webView.CoreWebView2 == null)
+                if (_disposed || _quiesced || request.IsCancellationRequested || _webView.CoreWebView2 == null)
                     return;
 
                 // v5.7.0: the pictures this page references live in a temp folder; the page asks for them
@@ -437,14 +440,25 @@ public abstract class OfficePanelBase : UserControl, IDisposable
     /// <see cref="OfficePanelContent"/> rather than a bare string.
     /// </para>
     /// </summary>
-    protected void NavigateAsync(Func<OfficePanelContent> build)
+    protected void NavigateAsync(Func<OfficePanelContent> build) =>
+        NavigateAsync(_ => build());
+
+    protected void NavigateAsync(Func<CancellationToken, OfficePanelContent> build)
     {
+        if (_disposed || _quiesced)
+            return;
+
         var dispatcher = Dispatcher;
         var request = _contentRequests.Begin();
 
-        _ = Task.Run(build).ContinueWith(t =>
+        _ = Task.Run(() => build(request), request).ContinueWith(t =>
         {
             var result = OfficePanelContentTaskResult.Read(t);
+            if (request.IsCancellationRequested)
+            {
+                result.Discard();
+                return;
+            }
 
             try
             {
@@ -469,7 +483,7 @@ public abstract class OfficePanelBase : UserControl, IDisposable
                         return;
                     }
 
-                    ApplyContent(result.Content);
+                    ApplyContent(result.Content, request);
                 });
             }
             catch (Exception e)
@@ -485,7 +499,7 @@ public abstract class OfficePanelBase : UserControl, IDisposable
     /// v6.7.1: puts the document and its floating navigation in place. The picture folder from the previous
     /// page is dropped here - each preview owns its folder for as long as it is on screen.
     /// </summary>
-    private void ApplyContent(OfficePanelContent content)
+    private void ApplyContent(OfficePanelContent content, CancellationToken request)
     {
         if (content.RenderError is not null)
         {
@@ -501,7 +515,7 @@ public abstract class OfficePanelBase : UserControl, IDisposable
 
         Navigation = content.Navigation ?? [];
 
-        NavigatePage(OfficePanelNavigation.Inject(content.Html, Navigation, content.SelectedIndex, DockNavigation));
+        NavigatePage(OfficePanelNavigation.Inject(content.Html, Navigation, content.SelectedIndex, DockNavigation), request);
     }
 
     private void ReportRenderFailure(
