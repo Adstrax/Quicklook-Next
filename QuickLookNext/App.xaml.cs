@@ -1096,6 +1096,13 @@ public partial class App : Application
     {
         RecordStartupPhase("runlistener-begin");
 
+        // Overlap background plugin discovery with tray setup. Native services must be ready first.
+        NativeMethods.QuickLookNext.Init();
+        RecordStartupPhase("after-native-init");
+
+        PluginManager.GetInstance();
+        RecordStartupPhase("after-plugin-manager");
+
         TrayIconManager.Start();
         RecordStartupPhase("after-tray-start");
 
@@ -1105,12 +1112,6 @@ public partial class App : Application
 
         if (e.Args.Contains("/first"))
             AutoStartupHelper.CreateAutorunShortcut();
-
-        NativeMethods.QuickLookNext.Init();
-        RecordStartupPhase("after-native-init");
-
-        PluginManager.GetInstance();
-        RecordStartupPhase("after-plugin-manager");
 
         ViewWindowManager.GetInstance();
         RecordStartupPhase("after-view-window-manager");

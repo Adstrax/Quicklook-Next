@@ -43,7 +43,7 @@ public sealed class PluginManager
     // v3.3.0: phase-1 gate - previews only wait until plugin ASSEMBLIES are
     // discovered; per-plugin Init continues in the background and the matched
     // plugin's Init is ensured on demand (EnsurePluginReady).
-    private readonly ManualResetEventSlim _loadGate = new(false);
+    private readonly PreviewMatchGate _loadGate = new();
     private readonly ConcurrentDictionary<IViewer, InitState> _initStates = new();
     // v3.4.0: rarely-used built-in plugins are NOT loaded at startup. They are
     // loaded on demand when a preview request reaches MatchLazyPlugin (or a
@@ -242,18 +242,6 @@ public sealed class PluginManager
     // already loaded", which showed up in the error log on every start.
     private readonly HashSet<string> _loadedPluginAssemblies = new(StringComparer.OrdinalIgnoreCase);
 
-    // v3.22.0: per-extension match cache for the preview hot path. The first
-    // preview of an extension pays the full priority-ordered CanHandle scan;
-    // later previews re-run the scan only up to the cached winner (inclusive),
-    // so a higher-priority plugin whose CanHandle depends on file content can
-    // still win for a different file of the same extension - the outcome is
-    // identical to a full scan, just with fewer CanHandle calls in the common
-    // case. Entries are cleared whenever the plugin list changes (lazy plugin
-    // loaded, user plugin uninstalled).
-    private readonly object _matchCacheLock = new();
-    private readonly Dictionary<string, (IViewer Plugin, int Index)> _matchCache = new(StringComparer.OrdinalIgnoreCase);
-    private const int MatchCacheMaxEntries = 128;
-
     // v3.31.0: serializes matching. Lazy expansion can now run on the thread
     // pool (see FindMatchAsync) while another preview asks for a match, and the
     // expansion mutates LoadedPlugins.
@@ -303,7 +291,7 @@ public sealed class PluginManager
         // v3.3.0: only waits for assembly discovery + instance creation, not
         // for every plugin's Init (which runs in the background and is ensured
         // per-plugin by EnsurePluginReady).
-        _loadGate.Wait();
+        _loadGate.Discovery.GetAwaiter().GetResult();
     }
 
     /// <summary>
@@ -339,7 +327,7 @@ public sealed class PluginManager
             }
             finally
             {
-                state.Done.Set();
+                state.Done.SetResult();
             }
         }
         else
@@ -347,7 +335,7 @@ public sealed class PluginManager
             // Another thread is (or has already finished) initializing this
             // plugin; wait for completion so the preview never runs View on
             // half-initialized static state.
-            state.Done.Wait();
+            state.Done.Task.GetAwaiter().GetResult();
         }
     }
 
@@ -381,22 +369,32 @@ public sealed class PluginManager
         if (string.IsNullOrEmpty(path))
             return null;
 
-        var (matched, needsLazyExpansion) = MatchWithoutLazy(path);
-
-        if (needsLazyExpansion)
-            matched = await Task.Run(() => ExpandLazyAndMatch(path, cancellation), cancellation).ConfigureAwait(true);
+        IViewer matched;
+        await _loadGate.EnterAsync(cancellation);
+        try
+        {
+            cancellation.ThrowIfCancellationRequested();
+            var result = MatchWithoutLazy(path);
+            matched = result.NeedsLazyExpansion
+                ? await Task.Run(() => ExpandLazyAndMatch(path, cancellation), cancellation)
+                : result.Match;
+        }
+        finally
+        {
+            _loadGate.Exit();
+        }
 
         cancellation.ThrowIfCancellationRequested();
-
+        var selected = matched ?? DefaultPlugin;
+        if (_initStates.TryGetValue(selected, out var state) && !state.Done.Task.IsCompleted)
+            await state.Done.Task.WaitAsync(cancellation);
+        cancellation.ThrowIfCancellationRequested();
         return PrepareResult(matched);
     }
 
     /// <summary>
-    /// v3.22.0/v3.31.0: matches a path against the plugins that are already
-    /// loaded, plus the per-extension match cache. When a cached winner exists
-    /// for the extension, the scan starts from the cached position instead of
-    /// the top, so repeated same-format previews skip the CanHandle calls of
-    /// every plugin below the winner.
+    /// Check plugins in priority order. Even files with identical extensions can
+    /// have different winners, so a cached winner cannot skip earlier probes.
     /// <para>
     /// Returns <c>NeedsLazyExpansion = true</c> when no loaded plugin claims the
     /// file and there are still not-yet-loaded built-ins left, so the caller can
@@ -412,37 +410,9 @@ public sealed class PluginManager
         {
             var plugins = LoadedPlugins;
 
-            var cached = TryGetCachedMatch(path, plugins, out var cachedIndex);
-
-            if (cachedIndex >= 0 && cachedIndex < plugins.Length)
-            {
-                // Re-verify from the top of the priority order up to and
-                // including the cached winner, exactly like a full scan would.
-                for (var i = 0; i <= cachedIndex; i++)
-                {
-                    var plugin = plugins[i];
-                    if (!CanHandle(plugin, path))
-                        continue;
-
-                    if (!ReferenceEquals(plugin, cached))
-                        RememberMatch(path, plugins, i);
-                    return (plugin, false);
-                }
-
-                // The cached plugin no longer claims this file; drop the stale
-                // entry and finish the scan where it left off.
-                ClearMatchCache();
-            }
-
-            for (var i = Math.Max(0, cachedIndex + 1); i < plugins.Length; i++)
-            {
-                var plugin = plugins[i];
+            foreach (var plugin in plugins)
                 if (CanHandle(plugin, path))
-                {
-                    RememberMatch(path, plugins, i);
                     return (plugin, false);
-                }
-            }
         }
 
         return (null, HasPendingLazyPlugin());
@@ -464,16 +434,7 @@ public sealed class PluginManager
         lock (_matchLock)
         {
             cancellation.ThrowIfCancellationRequested();
-            var lazy = MatchLazyPlugin(path, cancellation);
-
-            if (lazy != null)
-            {
-                var index = LoadedPlugins.IndexOf(lazy);
-                if (index >= 0)
-                    RememberMatch(path, LoadedPlugins, index);
-            }
-
-            return lazy;
+            return MatchLazyPlugin(path, cancellation);
         }
     }
 
@@ -517,67 +478,6 @@ public sealed class PluginManager
         }
 
         return can;
-    }
-
-    private IViewer TryGetCachedMatch(
-        string path, ImmutableArray<IViewer> plugins, out int index)
-    {
-        index = -1;
-        var key = GetMatchCacheKey(path);
-        if (key is null)
-            return null;
-
-        lock (_matchCacheLock)
-        {
-            if (!_matchCache.TryGetValue(key, out var entry))
-                return null;
-
-            // The plugin list changes when lazy plugins load or user plugins
-            // are uninstalled; both paths clear the cache, but guard anyway.
-            if (entry.Index >= plugins.Length ||
-                !ReferenceEquals(plugins[entry.Index], entry.Plugin))
-            {
-                _matchCache.Remove(key);
-                return null;
-            }
-
-            index = entry.Index;
-            return entry.Plugin;
-        }
-    }
-
-    private void RememberMatch(string path, ImmutableArray<IViewer> plugins, int index)
-    {
-        var key = GetMatchCacheKey(path);
-        if (key is null)
-            return;
-
-        lock (_matchCacheLock)
-        {
-            if (_matchCache.Count >= MatchCacheMaxEntries)
-                _matchCache.Clear();
-            if (index >= 0 && index < plugins.Length)
-                _matchCache[key] = (plugins[index], index);
-        }
-    }
-
-    private void ClearMatchCache()
-    {
-        lock (_matchCacheLock)
-            _matchCache.Clear();
-    }
-
-    private static string GetMatchCacheKey(string path)
-    {
-        // CLSID paths ("::...") behave like a pseudo-extension; directories
-        // have no extension and always fall back to the default plugin.
-        if (path.StartsWith("::", StringComparison.Ordinal))
-            return "::";
-        if (Directory.Exists(path))
-            return null;
-
-        var ext = Path.GetExtension(path);
-        return string.IsNullOrEmpty(ext) ? null : ext;
     }
 
     /// <summary>
@@ -764,10 +664,6 @@ public sealed class PluginManager
                 return seqA.CompareTo(seqB);
             });
 
-        // v3.22.0: the plugin list changed, so cached extension -> plugin
-        // entries may point at stale indexes; drop them.
-        ClearMatchCache();
-
         return instance;
     }
 
@@ -862,7 +758,7 @@ public sealed class PluginManager
             // start matching even if a plugin failed to load.
             lock (_matchLock)
                 LoadedPlugins = loaded is null ? [] : [.. loaded];
-            _loadGate.Set();
+            _loadGate.Publish();
         }
 
         if (loaded is null)
@@ -888,7 +784,7 @@ public sealed class PluginManager
     private sealed class InitState
     {
         public int Started;
-        public readonly ManualResetEventSlim Done = new(false);
+        public readonly TaskCompletionSource Done = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 
     private void LoadPlugins(string folder, List<(long Seq, IViewer Plugin)> loaded,
@@ -1161,9 +1057,6 @@ public sealed class PluginManager
                 }
             });
 
-            // The plugin list changed, so cached extension -> plugin entries may
-            // point at plugins that no longer exist; drop them under the same lock.
-            ClearMatchCache();
         }
     }
 
