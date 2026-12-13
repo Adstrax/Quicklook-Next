@@ -7,6 +7,11 @@
 > - **3.x and earlier** get one line per release here (closely related releases share a line); their
 >   detailed notes are kept in [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md).
 
+## QuickLook-Next 7.6.1
+
+- Fix false truncation warnings for JPEGs with large trailers, including photos from some Honor phones.
+- Check JPEG integrity in the background, cancel stale checks on file switches and ignore end markers from embedded EXIF thumbnails.
+
 ## QuickLook-Next 7.6.0
 
 - Improve middle-click lookup in large Explorer folders and cancel superseded preview, search and document loading tasks.

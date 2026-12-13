@@ -2,6 +2,11 @@
 
 > QuickLookNext Changelog starting from version `4.0.0`.
 
+## QuickLook-Next 7.6.1
+
+- 修复部分荣耀手机照片等带有大量尾部附加数据的 JPEG 被误报为文件不完整的问题。
+- 在后台检查 JPEG 完整性，切换文件时取消旧检查，避免将 EXIF 缩略图的结束标记误认为主图已完整。
+
 ## QuickLook-Next 7.6.0
 
 - 优化资源管理器大文件夹中的中键定位，快速切换文件时取消已过期的预览、搜索和文档加载任务。
