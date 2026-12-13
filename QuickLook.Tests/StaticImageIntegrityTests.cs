@@ -100,6 +100,32 @@ internal sealed class StaticImageIntegrityTests
             "progressive scan markers and bounded header segments are valid");
     }
 
+    public void JpegWithPhoneTrailerOrSplitMarkerIsAccepted()
+    {
+        foreach (var length in new[] { 65535, 116463, 3 * 65536 + 1 })
+        {
+            using var stream = new MemoryStream();
+            stream.Write([0xFF, 0xD8]);
+            stream.Write(JpegSegment(0xDA, 6));
+            stream.Write([0x12, 0x34, 0xFF, 0xD9]);
+            stream.Write(new byte[length]);
+            stream.Position = 3;
+            Assert.Equal(ImageContainerInspectionResult.Valid,
+                StaticImageIntegrity.Inspect(stream, ".JPG"), "metadata after main JPEG is allowed");
+            Assert.Equal(3L, stream.Position, "inspection preserves stream position");
+        }
+    }
+
+    public void ExifThumbnailCannotHideATruncatedMainJpeg()
+    {
+        using var stream = new MemoryStream([
+            0xFF, 0xD8, 0xFF, 0xE1, 0, 6, 0xFF, 0xD8, 0xFF, 0xD9,
+            .. JpegSegment(0xDA, 6), 0x12, 0x34, 0x56
+        ]);
+        Assert.True(StaticImageIntegrity.IsObviouslyTruncated(stream, ".jpg"),
+            "the thumbnail end marker is before the main scan");
+    }
+
     public void JpegWithoutEndMarkerIsRejected()
     {
         using var stream = new MemoryStream([

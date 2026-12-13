@@ -8,7 +8,9 @@
 // (at your option) any later version.
 
 using System;
+using System.Buffers;
 using System.Buffers.Binary;
+using System.Threading;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
@@ -41,7 +43,7 @@ internal sealed class ImageContainerMalformedException()
 
 internal static class StaticImageIntegrity
 {
-    private const int JpegEndMarkerSearchBytes = 64 * 1024;
+    private const int JpegBlockSize = 64 * 1024;
     private const int IsoBrandSearchBytes = 64 * 1024;
     private const int MaximumJpegHeaderMarkers = 10000;
 
@@ -54,7 +56,7 @@ internal static class StaticImageIntegrity
     private static readonly byte[] TiffBigEndianSignature = [(byte)'M', (byte)'M'];
     private static readonly byte[] IsoFtypType = [(byte)'f', (byte)'t', (byte)'y', (byte)'p'];
 
-    public static void Validate(string path)
+    public static void Validate(string path, CancellationToken token = default)
     {
         if (string.IsNullOrWhiteSpace(path))
             return;
@@ -73,7 +75,7 @@ internal static class StaticImageIntegrity
             FileAccess.Read,
             FileShare.ReadWrite | FileShare.Delete);
 
-        switch (Inspect(stream, extension))
+        switch (Inspect(stream, extension, token))
         {
             case ImageContainerInspectionResult.Truncated:
                 throw new ImageContainerTruncatedException();
@@ -84,7 +86,7 @@ internal static class StaticImageIntegrity
         }
     }
 
-    internal static ImageContainerInspectionResult Inspect(Stream stream, string extension)
+    internal static ImageContainerInspectionResult Inspect(Stream stream, string extension, CancellationToken token = default)
     {
         if (stream == null || !stream.CanRead || !stream.CanSeek)
             return ImageContainerInspectionResult.Valid;
@@ -98,7 +100,7 @@ internal static class StaticImageIntegrity
             return extension?.ToLowerInvariant() switch
             {
                 ".png" or ".apng" => InspectPng(stream),
-                ".jpg" or ".jpeg" or ".jfif" => InspectJpeg(stream),
+                ".jpg" or ".jpeg" or ".jfif" => InspectJpeg(stream, token),
                 ".bmp" => InspectBmp(stream),
                 ".tif" or ".tiff" => InspectTiff(stream),
                 ".avif" or ".heic" or ".heif" => InspectIsoBmff(stream, extension),
@@ -170,7 +172,7 @@ internal static class StaticImageIntegrity
         return ImageContainerInspectionResult.Truncated;
     }
 
-    private static ImageContainerInspectionResult InspectJpeg(Stream stream)
+    private static ImageContainerInspectionResult InspectJpeg(Stream stream, CancellationToken token)
     {
         var signature = CheckSignature(stream, JpegSignature);
         if (signature != ImageContainerInspectionResult.Valid)
@@ -215,7 +217,7 @@ internal static class StaticImageIntegrity
 
             if (marker == 0xDA)
             {
-                return HasJpegEndMarker(stream)
+                return HasJpegEndMarker(stream, segmentEnd, token)
                     ? ImageContainerInspectionResult.Valid
                     : ImageContainerInspectionResult.Truncated;
             }
@@ -469,20 +471,38 @@ internal static class StaticImageIntegrity
             yield return Encoding.ASCII.GetString(data, offset, 4);
     }
 
-    private static bool HasJpegEndMarker(Stream stream)
+    private static bool HasJpegEndMarker(Stream stream, long scanStart, CancellationToken token)
     {
-        var bytesToRead = (int)Math.Min(stream.Length, JpegEndMarkerSearchBytes);
-        var tail = new byte[bytesToRead];
-        if (!TryReadAt(stream, stream.Length - bytesToRead, tail))
+        // A phone can append depth data or a video after the main JPEG. Never
+        // count an EXIF thumbnail before the first scan as the main image.
+        var end = stream.Length;
+        Span<byte> last = stackalloc byte[2];
+        if (end - scanStart < 2)
             return false;
+        if (TryReadAt(stream, end - 2, last) && last[0] == 0xFF && last[1] == 0xD9)
+            return true;
 
-        for (var index = tail.Length - 2; index >= 0; index--)
+        var buffer = ArrayPool<byte>.Shared.Rent(JpegBlockSize);
+        try
         {
-            if (tail[index] == 0xFF && tail[index + 1] == 0xD9)
-                return true;
+            while (end - scanStart >= 2)
+            {
+                token.ThrowIfCancellationRequested();
+                var start = Math.Max(scanStart, end - JpegBlockSize);
+                var block = buffer.AsSpan(0, (int)(end - start));
+                if (!TryReadAt(stream, start, block))
+                    return false;
+                if (block.IndexOf((ReadOnlySpan<byte>)[0xFF, 0xD9]) >= 0)
+                    return true;
+                // Overlap by one byte for markers split between reads.
+                end = start + 1;
+            }
+            return false;
         }
-
-        return false;
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
     }
 
     private static ImageContainerInspectionResult CheckSignature(

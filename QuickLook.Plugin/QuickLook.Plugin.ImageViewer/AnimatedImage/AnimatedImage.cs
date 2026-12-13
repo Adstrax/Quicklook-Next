@@ -24,6 +24,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 
@@ -118,7 +119,7 @@ public class AnimatedImage : Image, IDisposable
         set => SetValue(ContextObjectProperty, value);
     }
 
-    private static void AnimationUriChanged(DependencyObject obj, DependencyPropertyChangedEventArgs ev)
+    private static async void AnimationUriChanged(DependencyObject obj, DependencyPropertyChangedEventArgs ev)
     {
         if (obj is not AnimatedImage instance)
             return;
@@ -126,7 +127,35 @@ public class AnimatedImage : Image, IDisposable
         try
         {
             instance._loadFailureReported = false;
-            StaticImageIntegrity.Validate(instance.AnimationUri?.LocalPath);
+            var path = instance.AnimationUri?.LocalPath;
+            instance.CancelPendingLoad();
+            var version = ++instance._loadVersion;
+            if (System.IO.Path.GetExtension(path)?.ToLowerInvariant() is ".jpg" or ".jpeg" or ".jfif")
+            {
+                // Large trailers can require several reads. Do not stall the UI
+                // or report a stale failure after the selection has changed.
+                var cancellation = new CancellationTokenSource();
+                instance._loadCancellation = cancellation;
+                var token = cancellation.Token;
+                try
+                {
+                    await Task.Run(() => StaticImageIntegrity.Validate(path, token), token);
+                }
+                catch (Exception) when (token.IsCancellationRequested || version != instance._loadVersion)
+                {
+                    return;
+                }
+                finally
+                {
+                    instance.CompleteLoad(cancellation);
+                }
+                if (instance._disposing || version != instance._loadVersion)
+                    return;
+            }
+            else
+            {
+                StaticImageIntegrity.Validate(path);
+            }
             instance._animation = InitAnimationProvider(
                 (Uri)ev.NewValue, instance.Meta, instance.ContextObject);
             ShowThumbnailAndStartAnimation(instance);
@@ -164,6 +193,9 @@ public class AnimatedImage : Image, IDisposable
     private static void ShowThumbnailAndStartAnimation(AnimatedImage instance, Size? renderSize = null,
         bool keepView = false)
     {
+        if (instance._animation == null)
+            return;
+
         instance.CancelPendingLoad();
         var cancellation = new CancellationTokenSource();
         instance._loadCancellation = cancellation;
@@ -243,6 +275,9 @@ public class AnimatedImage : Image, IDisposable
             return;
 
         if (instance._disposing)
+            return;
+
+        if (instance._animation == null)
             return;
 
         instance.CancelPendingLoad();
