@@ -346,7 +346,11 @@ public class WebpagePanel : UserControl
             // embedded pages) always belongs to the panel that is on screen.
             core.WebResourceRequested -= WebView_WebResourceRequested;
             core.WebResourceRequested += WebView_WebResourceRequested;
-            core.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All);
+            if (!_resourceFilterInstalled)
+            {
+                core.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All);
+                _resourceFilterInstalled = true;
+            }
 
             core.WebMessageReceived -= WebView_WebMessageReceived;
             core.WebMessageReceived += WebView_WebMessageReceived;
@@ -553,6 +557,8 @@ public class WebpagePanel : UserControl
             {
                 control.CoreWebView2.WebResourceRequested -= WebView_WebResourceRequested;
                 control.CoreWebView2.WebMessageReceived -= WebView_WebMessageReceived;
+                if (_resourceFilterInstalled)
+                    control.CoreWebView2.RemoveWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All);
             }
         }
         catch
@@ -560,6 +566,7 @@ public class WebpagePanel : UserControl
             // best effort - the controller may already be gone
         }
 
+        _resourceFilterInstalled = false;
         WebView2Lifecycle.Unregister(control);
 
         if (ReferenceEquals(Content, control))
@@ -994,8 +1001,12 @@ public class WebpagePanel : UserControl
         }
     }
 
+    private bool _resourceFilterInstalled;
+
     public void Dispose()
     {
+        if (_disposed)
+            return;
         _disposed = true;
         CancelShowWait();
 

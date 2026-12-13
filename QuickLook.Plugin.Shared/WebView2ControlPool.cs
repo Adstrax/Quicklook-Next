@@ -59,6 +59,7 @@ public static class WebView2ControlPool
     static WebView2ControlPool()
     {
         DisplayScale.Changed += ClearIdle;
+        QuickLook.Common.Plugin.PreviewCaches.IdleTrim += ReleaseSpare;
     }
 
     // v3.39.0: parked controls need a live HWND. A WebView2 whose parent window
@@ -67,6 +68,19 @@ public static class WebView2ControlPool
     // being left parentless.
     private static Window _parkingWindow;
     private static Grid _parkingGrid;
+
+    private static void ReleaseSpare()
+    {
+        WebView2 spare;
+        lock (Sync)
+        {
+            if (Idle.Count < 2)
+                return;
+            spare = Idle[0].Control;
+            Idle.RemoveAt(0);
+        }
+        DisposeSafely(spare);
+    }
 
     public static int IdleCount
     {
@@ -152,9 +166,7 @@ public static class WebView2ControlPool
     }
 
     /// <summary>
-    /// Drops every parked control. Called by the idle recycler right before it
-    /// reaps the browser processes, so the pool never hands out a control whose
-    /// Chromium side has been killed.
+    /// Drops every parked control and its off-screen host on the owning dispatcher.
     /// </summary>
     public static void ClearIdle()
     {
@@ -171,6 +183,14 @@ public static class WebView2ControlPool
 
         foreach (var control in parked)
             DisposeSafely(control);
+
+        if (_parkingWindow is { } host && host.Dispatcher.CheckAccess() &&
+            _parkingGrid?.Children.Count == 0)
+        {
+            _parkingWindow = null;
+            _parkingGrid = null;
+            host.Close();
+        }
     }
 
     /// <summary>
@@ -390,11 +410,12 @@ public static class WebView2ControlPool
         try
         {
             DetachFromParent(control);
-            control.Dispose();
         }
         catch
         {
             // best effort
         }
+        try { control.Dispose(); }
+        catch (Exception ex) { Debug.WriteLine(ex); }
     }
 }

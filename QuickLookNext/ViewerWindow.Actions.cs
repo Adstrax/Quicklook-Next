@@ -43,6 +43,7 @@ namespace QuickLookNext;
 
 public partial class ViewerWindow
 {
+    private bool _previewLease;
     // v1.2.9: plugin-provided More menu items, snapshotted into the unified
     // Mica menu (TrayMenuWindow) every time the menu is opened.
     private readonly List<TrayMenuEntry> _pluginMoreMenuEntries = new();
@@ -553,6 +554,11 @@ public partial class ViewerWindow
         Action<string, ExceptionDispatchInfo> exceptionHandler)
     {
         App.RecordPreviewPhase("begin-show", path);
+        if (!_previewLease)
+        {
+            Helpers.PreviewIdle.Shared.Open();
+            _previewLease = true;
+        }
         var showVersion = _showGate.Begin();
         _path = path;
         Plugin = matchedPlugin;
@@ -984,6 +990,7 @@ public partial class ViewerWindow
         if (App.IsMemoryDiagnosticsEnabled)
             Helpers.MemoryDiagnostics.Snapshot("preview-closed");
 
-        ProcessHelper.PerformAggressiveGC();
+        if (!Helpers.LowMemoryMode.WillReleaseMemory)
+            ProcessHelper.PerformAggressiveGC();
     }
 }

@@ -57,7 +57,9 @@ internal sealed class PdfPageBitmapCache
     /// - so the cache cannot become the reason the idle previewer holds memory.
     /// </summary>
     internal static readonly PdfPageBitmapCache Shared =
-        new(maxEntries: 8, maxBytes: 64L * 1024 * 1024, maxSingleBytes: 32L * 1024 * 1024);
+        new(maxEntries: 8, maxBytes: QuickLook.Common.Plugin.PreviewCaches.PdfBytes, maxSingleBytes: 32L * 1024 * 1024);
+
+    static PdfPageBitmapCache() => QuickLook.Common.Plugin.PreviewCaches.IdleTrim += Shared.Clear;
 
     private sealed class Entry
     {

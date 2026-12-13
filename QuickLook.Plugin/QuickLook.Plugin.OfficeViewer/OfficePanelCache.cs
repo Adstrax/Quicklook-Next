@@ -33,7 +33,9 @@ namespace QuickLook.Plugin.OfficeViewer;
 internal static class OfficePanelCache
 {
     private const int MaxEntries = 8;
-    private const long MaxBytes = 96L * 1024 * 1024;
+    private const long MaxBytes = QuickLook.Common.Plugin.PreviewCaches.OfficeBytes;
+
+    static OfficePanelCache() => QuickLook.Common.Plugin.PreviewCaches.IdleTrim += Clear;
     private const long MaxSingleBytes = 48L * 1024 * 1024;
 
     private static readonly BoundedFileCache<OfficePanelContent> Cache =
@@ -370,17 +372,15 @@ internal static class OfficePanelCache
         => OfficeImageStore.Cleanup(content?.ImageFolder);
 
     /// <summary>Drops every parsed panel and releases its picture folder.</summary>
-    internal static void Clear()
-    {
-        Cache.Clear();
-        lock (PendingSync)
-            Pending.Clear();
-        Interlocked.Exchange(ref _waiting, 0);
-    }
+    // A trim must never orphan in-flight builds or reset live reader counts.
+    internal static void Clear() => Cache.Clear();
 
     internal static void ResetForTests()
     {
         RetainAcrossPreviews = true;
         Clear();
+        lock (PendingSync)
+            Pending.Clear();
+        Interlocked.Exchange(ref _waiting, 0);
     }
 }

@@ -204,8 +204,8 @@ These keys are also stored in `QuickLookNext.config`.
 - Default: `300`
 - Type: `Integer`
 - Description: Seconds to wait after the last web-based preview (Markdown / Office /
-  HTML / SVG / CHM / font preview) closes before the app force-reclaims the
-  Chromium processes of its own WebView2 data folder. Set to `0` to disable.
+  HTML / SVG / CHM / font preview) closes before the app disposes parked
+  controllers and releases its browser environment. Set to `0` to disable.
 - Example:
   - `<WebView2IdleTimeoutSeconds>120</WebView2IdleTimeoutSeconds>`
 
@@ -220,6 +220,9 @@ These keys are also stored in `QuickLookNext.config`.
 - The tray menu presents this together with `<LowMemoryReleaseSeconds>`: **off**,
   release after 90 seconds / 5 minutes / 15 minutes / 30 minutes / 1 hour, or **never**.
 - **off** and **never** both keep the warmed process until it exits or is restarted.
+- With a timed release enabled, closing the last preview also starts a 20-second
+  cache cleanup delay. Opening another preview cancels that cleanup. The configured
+  process release deadline remains unchanged.
 
 ### `<LowMemoryReleaseSeconds>`
 - Default: `300`

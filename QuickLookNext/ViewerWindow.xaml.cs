@@ -178,6 +178,16 @@ public partial class ViewerWindow : Window
             // v6.1.1: WPF has no IsClosed, but the manager now keeps the closed
             // instance until its Background rebuild, and must not Show it again.
             IsClosedWindow = true;
+            if (_previewLease)
+            {
+                _previewLease = false;
+                _ = Helpers.PreviewIdle.Shared.ReleaseWhenIdleAsync(Dispatcher);
+            }
+            _pluginMoreMenuEntries.Clear();
+            _contentPlugin = null;
+            _staleViewerContent = null;
+            ContextObject.PendingViewerContent = null;
+            ContextObject.ViewerContent = null;
             _hwndSource?.RemoveHook(WindowProcedure);
             _hwndSource = null;
             StopTopBarPolling();

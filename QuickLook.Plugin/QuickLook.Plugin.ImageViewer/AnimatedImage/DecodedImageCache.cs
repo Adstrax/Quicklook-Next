@@ -33,12 +33,25 @@ internal static class DecodedImageCache
 {
     private const int MaxEntries = 24;
     // v3.29.0: halve the worst-case decoded-image retention (~192 MB -> ~96 MB).
-    private const long MaxTotalPixels = 24L * 1024 * 1024; // ~24 MP (~96 MB BGRA worst case)
+    private const long MaxTotalPixels = QuickLook.Common.Plugin.PreviewCaches.ImageBytes / 4;
     private const long MaxSinglePixels = 16L * 1024 * 1024;
 
     private static readonly object Sync = new();
     private static readonly Dictionary<string, LinkedListNode<Entry>> Map = [];
     private static readonly LinkedList<Entry> Lru = [];
+    private static long _pixels;
+
+    static DecodedImageCache() => QuickLook.Common.Plugin.PreviewCaches.IdleTrim += Clear;
+
+    internal static void Clear()
+    {
+        lock (Sync)
+        {
+            Map.Clear();
+            Lru.Clear();
+            _pixels = 0;
+        }
+    }
 
     private sealed class Entry
     {
@@ -87,6 +100,7 @@ internal static class DecodedImageCache
             if (Map.TryGetValue(key, out var existing))
             {
                 Lru.Remove(existing);
+                _pixels -= existing.Value.Pixels;
                 Map.Remove(key);
             }
 
@@ -98,24 +112,20 @@ internal static class DecodedImageCache
             });
             Map[key] = node;
             Lru.AddFirst(node);
-
+            _pixels += pixels;
             EvictLocked();
         }
     }
 
     private static void EvictLocked()
     {
-        var total = 0L;
-        foreach (var entry in Lru)
-            total += entry.Pixels;
-
-        while (Lru.Count > MaxEntries || total > MaxTotalPixels)
+        while (Lru.Count > MaxEntries || _pixels > MaxTotalPixels)
         {
             var last = Lru.Last;
             if (last == null)
                 break;
 
-            total -= last.Value.Pixels;
+            _pixels -= last.Value.Pixels;
             Map.Remove(last.Value.Key);
             Lru.RemoveLast();
         }

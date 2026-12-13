@@ -13,6 +13,7 @@ using System.IO;
 using System.IO.Compression;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading.Tasks;
 using System.Windows.Media.Imaging;
 
 namespace QuickLook.Plugin.OfficeViewer;
@@ -116,10 +117,27 @@ internal static class OfficeImageStore
         {
             Directory.Delete(folder, true);
         }
-        catch (Exception e)
+        catch (DirectoryNotFoundException) { }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
-            // The next preview writes its own folder; a leftover is only disk noise.
-            Debug.WriteLine(e.Message);
+            // The browser can briefly hold a file after navigation stops.
+            _ = RetryCleanupAsync(folder);
+        }
+        catch (Exception e) { Debug.WriteLine(e.Message); }
+    }
+
+    private static async Task RetryCleanupAsync(string folder)
+    {
+        foreach (var delay in new[] { 250, 1000, 4000 })
+        {
+            await Task.Delay(delay).ConfigureAwait(false);
+            try
+            {
+                Directory.Delete(folder, true);
+                return;
+            }
+            catch (DirectoryNotFoundException) { return; }
+            catch (Exception e) { Debug.WriteLine(e.Message); }
         }
     }
 

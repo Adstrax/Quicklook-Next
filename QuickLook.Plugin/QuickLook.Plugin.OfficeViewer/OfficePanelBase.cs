@@ -554,30 +554,35 @@ public abstract class OfficePanelBase : UserControl, IDisposable
 
     public void Dispose()
     {
-        _contentRequests.Invalidate();
+        if (_disposed)
+            return;
+        Quiesce();
         _disposed = true;
 
         var control = _webView;
         var folder = _imageFolder;
         _imageFolder = null;
 
-        if (!string.IsNullOrEmpty(folder))
-            OfficeImageStore.Cleanup(folder);
-        if (control?.CoreWebView2 is not null)
+        var reusable = true;
+        try
         {
-            try
+            if (control?.CoreWebView2 is { } core)
             {
                 if (_messageHandler is not null)
-                    control.CoreWebView2.WebMessageReceived -= _messageHandler;
-                control.CoreWebView2.NavigationCompleted -= RevealFirstFrame;
+                    core.WebMessageReceived -= _messageHandler;
+                core.NavigationCompleted -= RevealFirstFrame;
+                if (!string.IsNullOrEmpty(folder))
+                    core.ClearVirtualHostNameToFolderMapping(ImageHost);
             }
-            catch (Exception e)
-            {
-                Debug.WriteLine(e.Message);
-            }
+        }
+        catch (Exception e)
+        {
+            reusable = false;
+            Debug.WriteLine(e.Message);
         }
 
         _messageHandler = null;
+        OfficeImageStore.Cleanup(folder);
 
         if (_paper.Child != null && ReferenceEquals(_paper.Child, control))
             _paper.Child = null;
@@ -589,7 +594,10 @@ public abstract class OfficePanelBase : UserControl, IDisposable
         // as gone, then hand it back to the pool.
         control.Margin = new Thickness(0);
         WebView2Lifecycle.Unregister(control);
-        WebView2ControlPool.Release(control);
+        if (reusable)
+            WebView2ControlPool.Release(control);
+        else
+            WebView2ControlPool.Discard(control);
     }
 
     /// <summary>

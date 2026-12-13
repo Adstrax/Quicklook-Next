@@ -25,6 +25,8 @@ namespace QuickLook.Plugin.PDFViewer;
 /// </summary>
 internal static class PdfDocumentCache
 {
+    static PdfDocumentCache() => QuickLook.Common.Plugin.PreviewCaches.IdleTrim += Clear;
+
     private const long MaxReusableFileBytes = 32L * 1024 * 1024;
 
     private static readonly SingleDocumentCache<PdfDocumentWrapper> Documents = new();

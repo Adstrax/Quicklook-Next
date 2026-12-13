@@ -34,6 +34,30 @@ internal class OfficePanelCacheTests : SettingsFixture
         base.Teardown();
     }
 
+    public void TrimPreservesActiveImagesAndEvictsCachedCopies()
+    {
+        var path = Path.Combine(Root, "active.docx");
+        File.WriteAllText(path, "document");
+        int calls = 0;
+        OfficePanelContent Build(string folder)
+        {
+            calls++;
+            File.WriteAllText(Path.Combine(folder, "img.png"), "picture");
+            return Content(folder);
+        }
+
+        var first = OfficePanelCache.Get(path, Build);
+        try
+        {
+            OfficePanelCache.Clear();
+            Assert.True(File.Exists(Path.Combine(first.ImageFolder, "img.png")), "active images survive");
+            var next = OfficePanelCache.Get(path, Build);
+            try { Assert.Equal(2, calls, "cache rebuilt after trim"); }
+            finally { OfficeImageStore.Cleanup(next.ImageFolder); }
+        }
+        finally { OfficeImageStore.Cleanup(first.ImageFolder); }
+    }
+
     public void AnUnchangedDocumentIsParsedOnlyOnce()
     {
         var path = Path.Combine(Root, "paper.docx");
