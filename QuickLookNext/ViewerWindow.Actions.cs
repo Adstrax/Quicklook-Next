@@ -249,6 +249,9 @@ public partial class ViewerWindow
         _quiesceGate.Reset();
 
         ReplaceContextObject();
+        // Each file starts from the monitor centre. Keep this policy through
+        // deferred sizing until the user moves or resizes this preview.
+        ContextObject.CenterPreviewOnMonitor = !Pinned;
         App.RecordPreviewPhase("context-replaced", path);
 
         // v5.0.10 (#827): hand the plugin the monitor this preview is going to
@@ -257,7 +260,7 @@ public partial class ViewerWindow
         // a large landscape image open several monitors wide on mixed-DPI setups.
         // A live lookup is used rather than a cached one: this runs on every
         // preview, right before the first placement and before Prepare below.
-        ContextObject.HostDesktopSize = GetTargetDesktopSizeInDip();
+        ContextObject.HostDesktopSize = DesktopSizeForNextPlacement();
         App.RecordPreviewPhase("desktop-size", path);
 
         // v1.2.14: keep the previous content visible until the new one takes

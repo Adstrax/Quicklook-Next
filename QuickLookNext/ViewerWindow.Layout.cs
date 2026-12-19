@@ -46,7 +46,7 @@ public partial class ViewerWindow
     private void PositionWindow(Size size)
     {
         // If the window is now maximized, do not move it
-        if (WindowState == WindowState.Maximized)
+        if (WindowState == WindowState.Maximized || _isFullscreen)
             return;
 
         var timing = Stopwatch.StartNew();
@@ -101,8 +101,8 @@ public partial class ViewerWindow
     /// v5.0.10 (QL-Win/QuickLook#827): the monitor a window-sized request is
     /// measured against - which is the monitor the placement below is going to
     /// use. A new-window placement centres on the monitor of the foreground
-    /// window (the source the user is previewing from), while an existing
-    /// window keeps its position and is only pulled back onto its own monitor.
+    /// window (the source the user is previewing from). Subsequent files are
+    /// measured and positioned on the preview window's current monitor.
     /// </summary>
     private Size DesktopSizeForNextPlacement()
     {
@@ -147,28 +147,13 @@ public partial class ViewerWindow
 
     private Rect ResizeAndCentreExistingWindow(Size size)
     {
-        // Align window just like in macOS ...
-        //
-        // |10%|    80%    |10%|
-        // |---|-----------|---|---
-        // |TL |     T     |TR |10%
-        // |---|-----------|---|---
-        // |   |           |   |
-        // |L  |     C     | R |80%
-        // |   |           |   |
-        // |---|-----------|---|---
-        // |LB |     B     |RB |10%
-        // |---|-----------|---|---
-
-        // v5.5.0: the layout rule moved to Helpers/WindowPlacement (pure, unit tested) - the
-        // window keeps the DIP size and only takes the location from it.
+        // Keep the old anchor only for manual placement and pinned previews.
         var scale = DisplayDeviceHelper.GetScaleFactorFromWindow(this);
         var desktop = WindowHelper.GetDesktopRectFromWindowInPixel(this);
         var location = ContextObject.CenterPreviewOnMonitor
             ? WindowPlacement.CenterOnMonitor(size, scale, desktop)
             : WindowPlacement.PlaceNearExisting(this.GetWindowRectInPixel(), size, scale, desktop);
 
-        // Return absolute location and relative size
         return new Rect(location, size);
     }
 
@@ -191,7 +176,7 @@ public partial class ViewerWindow
     private void ApplyResizeRequest(Size size)
     {
         // A maximized window keeps its size (same rule as PositionWindow).
-        if (!IsLoaded || WindowState == WindowState.Maximized)
+        if (!IsLoaded || WindowState == WindowState.Maximized || _isFullscreen)
             return;
 
         // A plugin that measures asynchronously can reveal the real preview window as soon as its
@@ -312,10 +297,9 @@ public partial class ViewerWindow
         if (ContextObject.FitMinimumWindowToContent)
             size = ApplyPreviewMinimumSize(size);
 
-        if (Math.Abs(size.Width - Width) <= 0.5d && Math.Abs(size.Height - Height) <= 0.5d)
-            return;
-
         var newRect = ResizeAndCentreExistingWindow(size);
+        if (IsSamePlacement(newRect))
+            return;
 
         this.MoveWindow(newRect.Left, newRect.Top, newRect.Width, newRect.Height);
 

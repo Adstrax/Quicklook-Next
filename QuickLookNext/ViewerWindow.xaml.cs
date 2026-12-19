@@ -432,7 +432,11 @@ public partial class ViewerWindow : Window
     {
         const int WM_DISPLAYCHANGE = 0x007E;
         const int WM_SIZING = 0x0214;
+        const int WM_MOVING = 0x0216;
         const int WM_EXITSIZEMOVE = 0x0232;
+        if ((message == WM_MOVING || message == WM_SIZING) && ContextObject != null)
+            ContextObject.CenterPreviewOnMonitor = false;
+
         if (message == WM_SIZING)
             _userResizing = true;
         else if (message == WM_EXITSIZEMOVE && _userResizing)
