@@ -22,6 +22,31 @@ namespace QuickLook.Tests;
 /// </summary>
 internal class OfficePanelCacheTests : SettingsFixture
 {
+    public void PictureCopiesRespectCancellationAndRemainingBudget()
+    {
+        var source = Directory.CreateDirectory(Path.Combine(Root, "pictures")).FullName;
+        var destination = Path.Combine(Root, "copy");
+        File.WriteAllBytes(Path.Combine(source, "a.png"), [1, 2, 3]);
+        Assert.False(OfficeImageStore.TryCloneFiles(source, destination, new CancellationToken(true)),
+            "canceled copies skip disk work");
+        Assert.False(Directory.Exists(destination), "no output directory");
+        Assert.False(OfficeImageStore.TryCloneFiles(source, destination, remainingBytes: 2),
+            "skip a picture that would overflow the cache");
+        Assert.False(File.Exists(Path.Combine(destination, "a.png")), "no oversized copy");
+        Assert.True(OfficeImageStore.TryCloneFiles(source, destination, remainingBytes: 3),
+            "exact fit is accepted");
+    }
+
+    public void CacheMeasuresRetainedStringsAsUtf16()
+    {
+        var panel = new OfficePanelContent
+        {
+            Html = "abc",
+            Navigation = [new OfficeNavEntry("文", "A")]
+        };
+        Assert.Equal(10L, OfficePanelCache.EstimateTextBytes(panel), "HTML, label and target");
+    }
+
     public override void Setup()
     {
         base.Setup();

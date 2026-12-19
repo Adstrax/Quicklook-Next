@@ -48,6 +48,7 @@
         without making the tests load the PDF plugin and its native renderer.
     -->
     <ItemGroup>
+        <Compile Include="..\QuickLook.Plugin\QuickLook.Plugin.PDFViewer\PdfStreamCopy.cs" />
         <Compile Include="..\QuickLook.Plugin\QuickLook.Plugin.PDFViewer\PdfPageBitmapCache.cs">
             <Link>PdfPageBitmapCache.cs</Link>
         </Compile>

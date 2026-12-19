@@ -207,7 +207,7 @@ public class AnimatedImage : Image, IDisposable
         var task = instance._animation.GetThumbnail(requestedSize, cancellation.Token);
         if (task == null) return;
 
-        task.ContinueWith(completed => instance.Dispatcher.Invoke(() =>
+        task.ContinueWith(completed => instance.Dispatcher.InvokeAsync(() =>
         {
             instance.CompleteLoad(cancellation);
 
@@ -286,7 +286,7 @@ public class AnimatedImage : Image, IDisposable
         var version = ++instance._loadVersion;
         var task = instance._animation.GetRenderedFrame((int)ev.NewValue, cancellation.Token);
 
-        task.ContinueWith(completed => instance.Dispatcher.Invoke(() =>
+        task.ContinueWith(completed => instance.Dispatcher.InvokeAsync(() =>
         {
             instance.CompleteLoad(cancellation);
 

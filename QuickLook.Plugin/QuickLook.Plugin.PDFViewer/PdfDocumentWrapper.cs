@@ -17,6 +17,7 @@
 
 using System;
 using System.IO;
+using System.Threading;
 using PdfiumViewer;
 
 namespace QuickLook.Plugin.PDFViewer;
@@ -24,11 +25,21 @@ namespace QuickLook.Plugin.PDFViewer;
 public class PdfDocumentWrapper : IDisposable
 {
     public PdfDocumentWrapper(Stream stream, string password = null)
-    {
-        PdfStream = new MemoryStream((int)stream.Length);
-        stream.CopyTo(PdfStream);
+        : this(stream, password, CancellationToken.None) { }
 
-        PdfDocument = PdfDocument.Load(PdfStream, password);
+    internal PdfDocumentWrapper(Stream stream, string password, CancellationToken cancellation)
+    {
+        PdfStream = PdfStreamCopy.Read(stream, cancellation);
+        try
+        {
+            cancellation.ThrowIfCancellationRequested();
+            PdfDocument = PdfDocument.Load(PdfStream, password);
+        }
+        catch
+        {
+            PdfStream.Dispose();
+            throw;
+        }
 
         // v6.1.3: an unlocked document must never be handed to a later preview:
         // that preview would show protected content without asking for the

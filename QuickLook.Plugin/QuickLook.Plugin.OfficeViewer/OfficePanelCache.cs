@@ -12,7 +12,6 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
-using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -115,7 +114,7 @@ internal static class OfficePanelCache
 
         if (Cache.TryGet(fullPath, stamp, out var cached))
         {
-            var copy = CopyForPanel(cached);
+            var copy = CopyForPanel(cached, cancellation);
             if (copy is not null)
                 return copy;
 
@@ -164,7 +163,7 @@ internal static class OfficePanelCache
                 if (shared is null)
                     return null;
 
-                return CopyForPanel(shared) ?? BuildUncached(fullPath, folder => build(folder, cancellation));
+                return CopyForPanel(shared, cancellation) ?? BuildUncached(fullPath, folder => build(folder, cancellation));
             }
             finally
             {
@@ -196,7 +195,7 @@ internal static class OfficePanelCache
                 return null;
             }
 
-            Publish(fullPath, stamp, content);
+            Publish(fullPath, stamp, content, pending.Stop.Token);
             // Close admission before handing the result to a panel. Readers keep
             // the original until they finish copying, even if the leader closes.
             bool shared;
@@ -218,7 +217,7 @@ internal static class OfficePanelCache
             try
             {
                 cancellation.ThrowIfCancellationRequested();
-                return CopyForPanel(content) ?? BuildUncached(fullPath, folder => build(folder, cancellation));
+                return CopyForPanel(content, cancellation) ?? BuildUncached(fullPath, folder => build(folder, cancellation));
             }
             finally
             {
@@ -246,16 +245,19 @@ internal static class OfficePanelCache
         }
     }
 
-    private static OfficePanelContent CopyForPanel(OfficePanelContent content)
+    private static OfficePanelContent CopyForPanel(OfficePanelContent content, CancellationToken cancellation)
     {
+        cancellation.ThrowIfCancellationRequested();
         if (content is null || string.IsNullOrEmpty(content.ImageFolder))
             return content;
 
         var folder = OfficeImageStore.CreateFolder();
-        if (OfficeImageStore.TryCloneFiles(content.ImageFolder, folder))
+        if (OfficeImageStore.TryCloneFiles(content.ImageFolder, folder, cancellation) &&
+            !cancellation.IsCancellationRequested)
             return content.WithImageFolder(folder);
 
         OfficeImageStore.Cleanup(folder);
+        cancellation.ThrowIfCancellationRequested();
         return null;
     }
 
@@ -285,9 +287,10 @@ internal static class OfficePanelCache
     private static void Publish(
         string path,
         FileCacheStamp stamp,
-        OfficePanelContent content)
+        OfficePanelContent content,
+        CancellationToken cancellation)
     {
-        if (!RetainAcrossPreviews)
+        if (!RetainAcrossPreviews || cancellation.IsCancellationRequested)
             return;
 
         // A failed parse is useful only to the panel that requested it. Caching
@@ -302,10 +305,15 @@ internal static class OfficePanelCache
         string cacheFolder = null;
         OfficePanelContent cached;
 
+        // Avoid creating a second picture tree for an entry that cannot fit.
+        long textBytes = EstimateTextBytes(content);
+        if (textBytes > MaxSingleBytes)
+            return;
+
         if (HasFiles(content.ImageFolder))
         {
             cacheFolder = OfficeImageStore.CreateCacheFolder();
-            if (!OfficeImageStore.TryCloneFiles(content.ImageFolder, cacheFolder))
+            if (!OfficeImageStore.TryCloneFiles(content.ImageFolder, cacheFolder, cancellation, MaxSingleBytes - textBytes))
             {
                 OfficeImageStore.Cleanup(cacheFolder);
                 return;
@@ -339,19 +347,22 @@ internal static class OfficePanelCache
         }
     }
 
-    private static long EstimateSize(OfficePanelContent content)
+    // The retained strings are UTF-16. Counting code units avoids encoding
+    // multi-megabyte HTML just to decide whether the cache can hold it.
+    internal static long EstimateTextBytes(OfficePanelContent content)
     {
-        if (content is null)
-            return 0;
-
-        long bytes = Encoding.UTF8.GetByteCount(content.Html ?? string.Empty);
-
+        long chars = content.Html?.Length ?? 0;
         foreach (var entry in content.Navigation ?? [])
         {
-            bytes += Encoding.UTF8.GetByteCount(entry.Label ?? string.Empty);
-            bytes += Encoding.UTF8.GetByteCount(entry.Target ?? string.Empty);
+            chars += entry.Label?.Length ?? 0;
+            chars += entry.Target?.Length ?? 0;
         }
+        return chars * sizeof(char);
+    }
 
+    private static long EstimateSize(OfficePanelContent content)
+    {
+        long bytes = EstimateTextBytes(content);
         if (!string.IsNullOrEmpty(content.ImageFolder))
         {
             try

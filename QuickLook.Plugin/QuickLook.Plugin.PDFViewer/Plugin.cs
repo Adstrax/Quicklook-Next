@@ -20,6 +20,7 @@ using QuickLook.Common.Helpers;
 using QuickLook.Common.Plugin;
 using System;
 using System.IO;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
@@ -27,13 +28,14 @@ using System.Windows.Threading;
 
 namespace QuickLook.Plugin.PDFViewer;
 
-public sealed class Plugin : IViewer
+public sealed class Plugin : IViewer, IPreviewQuiesce
 {
     private ContextObject _context;
     private string _path;
     private PdfViewerControl _pdfControl;
     private PasswordControl _passwordControl;
     private bool _disposed;
+    private CancellationTokenSource _load;
     private bool _lowMemoryMode;
 
     public int Priority => -1;
@@ -106,13 +108,21 @@ public sealed class Plugin : IViewer
         // applied back on the UI thread when ready.
         var control = _pdfControl;
         var dispatcher = control.Dispatcher;
+        _load = new CancellationTokenSource();
+        var token = _load.Token;
         _ = Task.Run(() =>
         {
             using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-            return new PdfDocumentWrapper(stream);
-        }).ContinueWith(t =>
+            return new PdfDocumentWrapper(stream, null, token);
+        }, token).ContinueWith(t =>
         {
             var result = BackgroundTaskResult<PdfDocumentWrapper>.Read(t);
+            if (token.IsCancellationRequested)
+            {
+                if (result.IsSuccess)
+                    result.Value.Dispose();
+                return;
+            }
 
             try
             {
@@ -202,13 +212,27 @@ public sealed class Plugin : IViewer
         }
     }
 
+    public void Quiesce()
+    {
+        if (_disposed)
+            return;
+        _disposed = true;
+        _load?.Cancel();
+        _pdfControl?.Quiesce();
+    }
+
     public void Cleanup()
     {
         GC.SuppressFinalize(this);
-        _disposed = true;
-
+        Quiesce();
+        _load?.Dispose();
+        _load = null;
+        _passwordControl = null;
         if (_pdfControl != null)
+        {
+            _pdfControl.CurrentPageChanged -= UpdateWindowCaption;
             _pdfControl.FirstPagePresented -= OnFirstPagePresented;
+        }
 
         // v6.1.3: keep the parsed document for the next preview instead of
         // throwing it away; the cache decides whether it is safe to reuse.
@@ -238,6 +262,8 @@ public sealed class Plugin : IViewer
         _passwordControl = new PasswordControl();
         _passwordControl.PasswordRequested += (string password) =>
         {
+            if (_disposed)
+                return false;
             try
             {
                 context.ViewerContent = _pdfControl;

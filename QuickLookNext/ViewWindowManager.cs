@@ -336,6 +336,10 @@ public class ViewWindowManager : IDisposable
         Helpers.PreviewWarmUp.NotePreviewRequested();
         App.RecordPreviewPhase("request", path);
 
+        // After idle release, overlap discovery with construction of the first window.
+        if (StartupWarmUp.IsColdIdle)
+            PluginManager.GetInstance();
+
         var window = EnsureViewerWindow();
         var switching = window.IsVisible && !string.IsNullOrEmpty(_invokedPath);
         if (switching)
@@ -575,6 +579,7 @@ public class ViewWindowManager : IDisposable
 
         EnsureViewerWindow().UnloadPlugin();
 
+        PreviewWarmUp.NoteFamily(matchedPlugin.GetType().Assembly.GetName().Name);
         _viewerWindow.BeginShow(matchedPlugin, path,
             (failedPath, exception) => CurrentPluginFailed(failedPath, exception, request));
     }

@@ -13,6 +13,7 @@ using System.IO;
 using System.IO.Compression;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Media.Imaging;
 
@@ -76,19 +77,25 @@ internal static class OfficeImageStore
     /// ownership rule still holds everywhere.
     /// </para>
     /// </summary>
-    internal static bool TryCloneFiles(string source, string destination)
+    internal static bool TryCloneFiles(string source, string destination,
+        CancellationToken cancellation = default, long remainingBytes = long.MaxValue)
     {
+        if (cancellation.IsCancellationRequested)
+            return false;
         if (string.IsNullOrEmpty(source) || !Directory.Exists(source))
             return true;
 
         try
         {
             Directory.CreateDirectory(destination);
-            foreach (var file in Directory.EnumerateFiles(source))
+            foreach (var file in new DirectoryInfo(source).EnumerateFiles())
             {
-                var target = Path.Combine(destination, Path.GetFileName(file));
-                if (!CreateHardLink(target, file, IntPtr.Zero))
-                    File.Copy(file, target, overwrite: true);
+                if (cancellation.IsCancellationRequested || file.Length > remainingBytes)
+                    return false;
+                remainingBytes -= file.Length;
+                var target = Path.Combine(destination, file.Name);
+                if (!CreateHardLink(target, file.FullName, IntPtr.Zero))
+                    File.Copy(file.FullName, target, overwrite: true);
             }
 
             return true;

@@ -164,6 +164,17 @@ internal static class PreviewWarmUp
 
     private static readonly string[] _warmed = new string[Families.Count];
     private static int _warmedCount;
+    private static readonly HashSet<string> Previewed = new(StringComparer.OrdinalIgnoreCase);
+
+    // A real panel already paid the startup cost, even if it has since closed.
+    internal static void NoteFamily(string name)
+    {
+        if (name != null && Families.ContainsKey(name))
+            Previewed.Add(name);
+    }
+
+    internal static bool NeedsSample(string name) => !Previewed.Contains(name);
+
     private static bool _started;
 
     /// <summary>
@@ -199,6 +210,7 @@ internal static class PreviewWarmUp
         _started = false;
         _warmedCount = 0;
         Array.Clear(_warmed);
+        Previewed.Clear();
     }
 
     internal static void Start(bool afterFirstPreview = false)
@@ -244,6 +256,8 @@ internal static class PreviewWarmUp
                 foreach (var family in families)
                 {
                     await WaitForPreviewQuietAsync();
+                    if (!NeedsSample(family))
+                        continue;
 
                     try
                     {

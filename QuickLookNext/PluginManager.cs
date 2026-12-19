@@ -38,7 +38,7 @@ namespace QuickLookNext;
 
 public sealed class PluginManager
 {
-    private static PluginManager _instance;
+    private static readonly Lazy<PluginManager> Instance = new(() => new PluginManager());
     private readonly Task _loadTask;
     // v3.3.0: phase-1 gate - previews only wait until plugin ASSEMBLIES are
     // discovered; per-plugin Init continues in the background and the matched
@@ -341,7 +341,7 @@ public sealed class PluginManager
 
     internal static PluginManager GetInstance()
     {
-        return _instance ??= new PluginManager();
+        return Instance.Value;
     }
 
     internal IViewer FindMatch(string path)

@@ -59,7 +59,7 @@ public static class WebView2ControlPool
     static WebView2ControlPool()
     {
         DisplayScale.Changed += ClearIdle;
-        QuickLook.Common.Plugin.PreviewCaches.IdleTrim += ReleaseSpare;
+        QuickLook.Common.Plugin.PreviewCaches.IdleTrim += ClearIdle;
     }
 
     // v3.39.0: parked controls need a live HWND. A WebView2 whose parent window
@@ -68,19 +68,6 @@ public static class WebView2ControlPool
     // being left parentless.
     private static Window _parkingWindow;
     private static Grid _parkingGrid;
-
-    private static void ReleaseSpare()
-    {
-        WebView2 spare;
-        lock (Sync)
-        {
-            if (Idle.Count < 2)
-                return;
-            spare = Idle[0].Control;
-            Idle.RemoveAt(0);
-        }
-        DisposeSafely(spare);
-    }
 
     public static int IdleCount
     {

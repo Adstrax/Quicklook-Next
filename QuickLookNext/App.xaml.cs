@@ -1100,8 +1100,11 @@ public partial class App : Application
         NativeMethods.QuickLookNext.Init();
         RecordStartupPhase("after-native-init");
 
-        PluginManager.GetInstance();
-        RecordStartupPhase("after-plugin-manager");
+        if (StartupWarmUp.IsEnabled)
+        {
+            PluginManager.GetInstance();
+            RecordStartupPhase("after-plugin-manager");
+        }
 
         TrayIconManager.Start();
         RecordStartupPhase("after-tray-start");

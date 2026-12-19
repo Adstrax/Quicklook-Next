@@ -166,6 +166,19 @@ public partial class PdfViewerControl : UserControl, INotifyPropertyChanged, IDi
 
     public PdfDocumentWrapper PdfDocumentWrapper { get; private set; }
 
+    // Retire queued work while the host still displays the last completed page.
+    internal void Quiesce()
+    {
+        _pdfLoaded = false;
+        _awaitingFirstPage = false;
+        ++_documentGeneration;
+        ++_renderVersion;
+        _prefetchTimer.Stop();
+        _sharpTileTimer.Stop();
+        ReleaseThumbnailRequests();
+        ReleasePageRenders();
+    }
+
     public void Dispose()
     {
         GC.SuppressFinalize(this);
