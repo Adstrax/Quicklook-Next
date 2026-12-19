@@ -89,6 +89,22 @@ internal class ArchiveTreeSearchTests
             "a canceled search reports cancellation");
     }
 
+    public void DeepLevelsAndShallowSiblingsUseTheSameRootDepth()
+    {
+        var root = new ArchiveFileEntry("root", true);
+        var sibling = new ArchiveFileEntry("file", false, root);
+        var leaf = root;
+        for (int i = 0; i < 20000; i++)
+            leaf = new ArchiveFileEntry("folder", true, leaf);
+
+        Assert.Equal(1, leaf.Level, "deepest entry can be queried first");
+        Assert.Equal(20001, root.Level, "root includes the full path");
+        Assert.Equal(20000, sibling.Level, "siblings use the longest branch");
+        Assert.Equal(0, sibling.ChildEntries.Count, "leaf has no children");
+        Assert.True(ReferenceEquals(root.ChildEntries[1], sibling),
+            "folders sort before files");
+    }
+
     public void DeepSearchLinksOnlyTheMatchingBranchWithoutChangingTheSource()
     {
         var root = new ArchiveFileEntry("root", true);

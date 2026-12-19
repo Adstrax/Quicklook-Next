@@ -80,10 +80,10 @@ internal static class ArchiveTreeSearch
                     }
                 }
 
-                if (next < source.Children.Count)
+                if (next < source.ChildEntries.Count)
                 {
                     path[depth] = (source, next + 1);
-                    path.Add((source.Children.Keys[next], -1));
+                    path.Add((source.ChildEntries[next], -1));
                 }
                 else
                 {

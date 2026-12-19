@@ -166,7 +166,7 @@
             </Style>
 
             <HierarchicalDataTemplate DataType="{x:Type local:ArchiveFileEntry}"
-                                      ItemsSource="{Binding Children.Keys}">
+                                      ItemsSource="{Binding ChildEntries}">
                 <Grid Margin="1,2"
                       ToolTip="{Binding DisplayPath}"
                       ToolTipService.ShowDuration="60000">

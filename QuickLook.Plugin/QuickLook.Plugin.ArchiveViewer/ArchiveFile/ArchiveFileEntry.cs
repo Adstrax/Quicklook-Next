@@ -1,4 +1,4 @@
-﻿// Copyright © 2017-2026 QL-Win Contributors
+// Copyright © 2017-2026 QL-Win Contributors
 //
 // This file is part of QuickLookNext program.
 //
@@ -26,7 +26,7 @@ namespace QuickLook.Plugin.ArchiveViewer.ArchiveFile;
 public class ArchiveFileEntry : IComparable<ArchiveFileEntry>, INotifyPropertyChanged
 {
     private readonly ArchiveFileEntry _parent;
-    private int _cachedDepth = -1;
+    private SortedList<ArchiveFileEntry, bool> _children;
     private int _cachedLevel = -1;
     private bool _isExpanded;
     private bool _isSelected;
@@ -45,7 +45,14 @@ public class ArchiveFileEntry : IComparable<ArchiveFileEntry>, INotifyPropertyCh
         _parent?.Children.Add(this, false);
     }
 
-    public SortedList<ArchiveFileEntry, bool> Children { get; set; } = [];
+    public SortedList<ArchiveFileEntry, bool> Children
+    {
+        get => _children ??= [];
+        set => _children = value;
+    }
+
+    // Reading a leaf during binding or search should not allocate a sorted list.
+    public IList<ArchiveFileEntry> ChildEntries => _children?.Keys ?? Array.Empty<ArchiveFileEntry>();
 
     public string Name { get; set; }
     public string ArchivePath { get; set; }
@@ -67,7 +74,7 @@ public class ArchiveFileEntry : IComparable<ArchiveFileEntry>, INotifyPropertyCh
     public string SearchQuery { get; set; }
     public ArchiveFileEntry Parent => _parent;
     public IEnumerable<ArchiveFileEntry> Folders =>
-        Children.Keys.Where(entry => entry.IsFolder);
+        ChildEntries.Where(entry => entry.IsFolder);
     public string DisplayPath => string.IsNullOrWhiteSpace(ArchivePath)
         ? Name ?? string.Empty
         : QuickLook.Plugin.ArchiveViewer.ArchiveFile.ArchivePath.Normalize(ArchivePath);
@@ -84,11 +91,19 @@ public class ArchiveFileEntry : IComparable<ArchiveFileEntry>, INotifyPropertyCh
             if (_cachedLevel != -1)
                 return _cachedLevel;
 
-            if (_parent == null)
-                _cachedLevel = GetDepth();
-            else
-                _cachedLevel = _parent.Level - 1;
+            var ancestor = this;
+            int distance = 0;
+            while (ancestor._cachedLevel == -1 && ancestor._parent != null)
+            {
+                ancestor = ancestor._parent;
+                distance++;
+            }
+            if (ancestor._cachedLevel == -1)
+                ancestor._cachedLevel = ancestor.GetDepth();
 
+            int level = ancestor._cachedLevel - distance;
+            for (var node = this; node != ancestor; node = node._parent)
+                node._cachedLevel = level++;
             return _cachedLevel;
         }
     }
@@ -109,12 +124,23 @@ public class ArchiveFileEntry : IComparable<ArchiveFileEntry>, INotifyPropertyCh
     /// </summary>
     private int GetDepth()
     {
-        if (_cachedDepth != -1)
-            return _cachedDepth;
+        // Keep one frame per ancestor, even for very wide archives.
+        var stack = new Stack<(ArchiveFileEntry Node, int Next)>();
+        stack.Push((this, 0));
+        int depth = 1;
+        while (stack.TryPop(out var frame))
+        {
+            var children = frame.Node.ChildEntries;
+            if (frame.Next >= children.Count)
+                continue;
 
-        var max = Children.Keys.Count == 0 ? 0 : Children.Keys.Max(r => r.GetDepth());
-        _cachedDepth = max + 1;
-        return _cachedDepth;
+            stack.Push((frame.Node, frame.Next + 1));
+            depth = Math.Max(depth, stack.Count + 1);
+            var child = children[frame.Next];
+            if (child.ChildEntries.Count > 0)
+                stack.Push((child, 0));
+        }
+        return depth;
     }
 
     private void SetField<T>(
