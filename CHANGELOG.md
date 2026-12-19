@@ -7,6 +7,13 @@
 > - **3.x and earlier** get one line per release here (closely related releases share a line); their
 >   detailed notes are kept in [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md).
 
+## QuickLook-Next 7.7.0
+
+- Keep previews centered on the current monitor when switching between file types.
+- Scan folders in one pass, process subtrees in parallel on fixed drives and avoid traversing directory links.
+- Reduce temporary allocations for large text, logs and CSV previews. Preserve UTF-16 surrogate pairs when truncating long lines.
+- Read JPEG dimensions from headers and fall back to the existing decoder when needed.
+
 ## QuickLook-Next 7.6.1
 
 - Fix false truncation warnings for JPEGs with large trailers, including photos from some Honor phones.
