@@ -400,4 +400,25 @@ internal sealed class StaticImageIntegrityTests
         payload.CopyTo(data, 8);
         return data;
     }
+
+    public void PngLayoutReadsOnlyTheHeader()
+    {
+        var data = new byte[13];
+        BinaryPrimitives.WriteInt32BigEndian(data, 72000);
+        BinaryPrimitives.WriteInt32BigEndian(data.AsSpan(4), 1200);
+        using var stream = CreatePng(Chunk("IHDR", data), Chunk("IDAT", new byte[100]));
+        Assert.True(StaticImageIntegrity.TryReadPngSize(stream, out var w, out var h), "PNG dimensions");
+        Assert.Equal(72000, w, "full width");
+        Assert.Equal(1200, h, "height");
+        Assert.Equal(33L, stream.Position, "pixel data untouched");
+    }
+
+    public void InvalidPngHeaderFallsBackToDecoder()
+    {
+        using var truncated = CreatePng(Chunk("IHDR", new byte[12]));
+        using var empty = CreatePng(Chunk("IHDR", new byte[13]));
+        using var wrong = CreatePng(Chunk("IDAT", new byte[13]));
+        foreach (var stream in new[] { truncated, empty, wrong })
+            Assert.False(StaticImageIntegrity.TryReadPngSize(stream, out _, out _), "invalid layout hint");
+    }
 }

@@ -118,7 +118,7 @@ internal static class PreviewWarmUp
     /// is what started the preparation, that preview is the thing that must not compete
     /// with it.
     /// </summary>
-    private static readonly TimeSpan FirstDelay = TimeSpan.FromSeconds(3);
+    private static readonly TimeSpan FirstDelay = TimeSpan.FromSeconds(1);
 
     /// <summary>Pause between two families, so input is never held up for long.</summary>
     private static readonly TimeSpan BetweenFamilies = TimeSpan.FromMilliseconds(500);
@@ -176,11 +176,6 @@ internal static class PreviewWarmUp
     /// <summary>How long after a preview request the warm-up keeps its hands off the UI thread.</summary>
     private static readonly TimeSpan PreviewQuiet = TimeSpan.FromMilliseconds(1200);
 
-    /// <summary>The longest the warm-up waits for that quiet moment before going ahead.</summary>
-    private static readonly TimeSpan PreviewQuietLimit = TimeSpan.FromSeconds(5);
-
-    private static readonly TimeSpan PreviewQuietPoll = TimeSpan.FromMilliseconds(200);
-
     /// <summary>
     /// Called (on the UI thread) whenever a real preview is about to be shown.
     /// </summary>
@@ -228,7 +223,7 @@ internal static class PreviewWarmUp
                 List<string> families;
                 try
                 {
-                families = await Task.Run(() => ChooseFamilies(CurrentFamilyCountChoice.Count));
+                    families = await Task.Run(() => ChooseFamilies(CurrentFamilyCountChoice.Count));
                 }
                 catch
                 {
@@ -250,11 +245,6 @@ internal static class PreviewWarmUp
                 {
                     await WaitForPreviewQuietAsync();
 
-                    // A request queued while the previous family loaded must be
-                    // dispatched before the next panel build: the loop's awaits
-                    // otherwise resume at Normal priority, ahead of it.
-                    await YieldToDispatcherAsync(DispatcherPriority.Background);
-
                     try
                     {
                         await WarmOneAsync(family);
@@ -268,6 +258,9 @@ internal static class PreviewWarmUp
                 }
 
                 WriteDiagnostics();
+                if (_warmedCount > 0 && Application.Current?.Dispatcher is { } dispatcher &&
+                    LowMemoryMode.WillReleaseMemory)
+                    _ = PreviewIdle.Shared.AfterWarmUpAsync(dispatcher);
             }),
             DispatcherPriority.ApplicationIdle);
     }
@@ -275,22 +268,24 @@ internal static class PreviewWarmUp
     /// <summary>
     /// Waits until no preview has been requested for <see cref="PreviewQuiet"/>, so a
     /// panel build does not hold the UI thread when someone asks for a preview.
-    /// Bounded by <see cref="PreviewQuietLimit"/>: a user who previews continuously
-    /// still gets a completed warm-up eventually.
+    /// Recheck after yielding so input queued during the delay wins as well.
     /// </summary>
     private static async Task WaitForPreviewQuietAsync()
     {
-        var deadline = Environment.TickCount64 + (long)PreviewQuietLimit.TotalMilliseconds;
-
-        while (Environment.TickCount64 < deadline)
+        while (true)
         {
-            var since = Environment.TickCount64 - Volatile.Read(ref _lastPreviewRequestMs);
-            if (since >= (long)PreviewQuiet.TotalMilliseconds)
+            await YieldToDispatcherAsync(DispatcherPriority.Background);
+            var delay = QuietDelayMs(Environment.TickCount64, Volatile.Read(ref _lastPreviewRequestMs));
+            if (delay == 0)
                 return;
 
-            await Task.Delay(PreviewQuietPoll);
+            await Task.Delay(delay);
         }
     }
+
+    internal static int QuietDelayMs(long now, long lastRequest) =>
+        lastRequest == 0 ? 0 : (int)Math.Clamp(PreviewQuiet.TotalMilliseconds - (now - lastRequest),
+            0, PreviewQuiet.TotalMilliseconds);
 
     /// <summary>
     /// Finishes once the dispatcher has drained everything at a higher priority than

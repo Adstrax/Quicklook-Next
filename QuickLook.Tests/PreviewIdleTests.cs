@@ -38,4 +38,23 @@ internal class PreviewIdleTests
             PreviewCaches.IdleTrim -= Trim;
         }
     }
+
+    public void WarmUpTrimYieldsToRealWindowsAndExistingCloseTimers()
+    {
+        var idle = new PreviewIdle();
+        var warm = idle.BeginWarmUpRelease().Value;
+        idle.Open();
+        Assert.True(warm.IsCancellationRequested, "real preview cancels sample trim");
+        Assert.False(idle.BeginWarmUpRelease().HasValue, "active window protected");
+        var close = idle.Close().Value;
+        Assert.False(idle.BeginWarmUpRelease().HasValue, "keep the existing close deadline");
+        Assert.False(close.IsCancellationRequested, "close still trims");
+    }
+
+    public void WarmUpWaitsForQuietEvenDuringLongBursts()
+    {
+        Assert.Equal(0, PreviewWarmUp.QuietDelayMs(100, 0), "no requests");
+        Assert.Equal(1150, PreviewWarmUp.QuietDelayMs(50000, 49950), "recent input wins");
+        Assert.Equal(0, PreviewWarmUp.QuietDelayMs(51200, 50000), "quiet window elapsed");
+    }
 }

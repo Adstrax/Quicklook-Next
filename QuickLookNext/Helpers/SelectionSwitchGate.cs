@@ -95,3 +95,32 @@ internal sealed class SelectionSwitchGate
         }
     }
 }
+
+// Dispatcher-owned. A slow Explorer read can have at most one successor.
+internal sealed class SelectionReadQueue
+{
+    private int? _pending;
+    internal bool Busy { get; private set; }
+
+    internal bool Request(int version, out int start)
+    {
+        start = version;
+        if (Busy)
+        {
+            _pending = version;
+            return false;
+        }
+        Busy = true;
+        return true;
+    }
+
+    internal bool Complete(out int next)
+    {
+        next = _pending.GetValueOrDefault();
+        Busy = _pending.HasValue;
+        _pending = null;
+        return Busy;
+    }
+
+    internal void ClearPending() => _pending = null;
+}

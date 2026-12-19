@@ -124,7 +124,7 @@ public partial class MetaProvider
             // is a large native library; loading it here just to learn the size cost
             // ~600 ms on the first image of a session (measured: 653 ms inside
             // Prepare for a 1.6 KB PNG). WIC reads the header in a few milliseconds.
-            if (TryGetWicSize(_path, out var wicSize))
+            if (TryGetHeaderSize(_path, out var wicSize))
             {
                 _pingSize = wicSize;
                 return wicSize;
@@ -161,12 +161,12 @@ public partial class MetaProvider
     }
 
     /// <summary>
-    /// Reads only the image header through WIC, the same decoder the panel uses.
+    /// Reads PNG dimensions directly, otherwise probes the first frame through WIC.
     /// <see cref="BitmapCreateOptions.DelayCreation"/> plus
     /// <see cref="BitmapCacheOption.None"/> keep the pixels off the heap; only the
     /// frame's dimensions are touched.
     /// </summary>
-    private static bool TryGetWicSize(string path, out Size size)
+    private static bool TryGetHeaderSize(string path, out Size size)
     {
         size = Size.Empty;
 
@@ -175,6 +175,16 @@ public partial class MetaProvider
             using var stream = new FileStream(
                 path, FileMode.Open, FileAccess.Read,
                 FileShare.ReadWrite | FileShare.Delete);
+            if (Path.GetExtension(path).Equals(".png", StringComparison.OrdinalIgnoreCase))
+            {
+                if (StaticImageIntegrity.TryReadPngSize(stream, out int width, out int height))
+                {
+                    size = new Size(width, height);
+                    return true;
+                }
+                stream.Position = 0;
+            }
+
             var decoder = BitmapDecoder.Create(
                 stream,
                 BitmapCreateOptions.DelayCreation | BitmapCreateOptions.IgnoreColorProfile,

@@ -35,7 +35,7 @@ namespace QuickLookNext;
 /// </para>
 /// <para>
 /// Explorer raises EVENT_OBJECT_SELECTION* for its list view, so the selection is
-/// read when that event arrives (debounced by 40 ms to coalesce selection
+/// read when that event arrives (debounced by 25 ms to coalesce selection
 /// bursts), and a slow 1.5 s poll is kept as a fallback for shell views that do
 /// not raise it (the desktop, third-party file managers).
 /// </para>
@@ -52,22 +52,20 @@ internal class FocusMonitor
     private nint _winEventHook;
     private User32.WinEventProc _winEventProc; // keep alive: the OS holds a raw pointer
     private DispatcherTimer _debounce;
-    private CancellationTokenSource _pollCancellation;
-    private int _pollGeneration;
+    private DispatcherTimer _poll;
+    private readonly SelectionReadQueue _reads = new();
 
     public bool IsRunning => _isRunning;
 
-    public void Start()
+    public void Start(string selection = null)
     {
-        CancellationTokenSource pollCancellation;
-
         lock (_sync)
         {
             if (_isRunning)
                 return;
 
             _isRunning = true;
-            _switchGate.Reset(GetSelectionSafe());
+            _switchGate.Reset(selection ?? GetSelectionSafe());
 
             // The WinEvent callback is delivered on the thread that installed the hook
             // (the UI thread, which has the message pump), so a DispatcherTimer is the
@@ -78,10 +76,11 @@ internal class FocusMonitor
                 // selection is being dragged, short enough to be invisible.
                 Interval = TimeSpan.FromMilliseconds(25),
             };
-            _debounce.Tick += (_, _) =>
+            _debounce.Tick += (sender, _) =>
             {
+                if (sender != _debounce) return;
                 _debounce.Stop();
-                _ = Task.Run(CheckSelection);
+                CheckSelection();
             };
 
             _winEventProc = OnShellSelectionChanged;
@@ -90,27 +89,30 @@ internal class FocusMonitor
                 IntPtr.Zero, _winEventProc, 0, 0,
                 User32.WINEVENT_OUTOFCONTEXT | User32.WINEVENT_SKIPOWNPROCESS);
 
-            pollCancellation = new CancellationTokenSource();
-            _pollCancellation = pollCancellation;
-            var generation = ++_pollGeneration;
-            _ = Task.Run(() => PollLoop(generation, pollCancellation));
+            _poll = new DispatcherTimer(DispatcherPriority.Background)
+            {
+                Interval = TimeSpan.FromSeconds(1.5)
+            };
+            _poll.Tick += (_, _) =>
+            {
+                if (_debounce is { IsEnabled: false } && !_reads.Busy)
+                    CheckSelection();
+            };
+            _poll.Start();
         }
     }
 
     public void Stop()
     {
-        CancellationTokenSource pollCancellation;
         DispatcherTimer timer;
 
         lock (_sync)
         {
             _isRunning = false;
-            _pollGeneration++;
             _switchGate.InvalidateReads();
-
-            pollCancellation = _pollCancellation;
-            _pollCancellation = null;
-            pollCancellation?.Cancel();
+            _reads.ClearPending();
+            _poll?.Stop();
+            _poll = null;
 
             if (_winEventHook != IntPtr.Zero)
             {
@@ -190,62 +192,37 @@ internal class FocusMonitor
         if (!_isRunning || !ReferenceEquals(_debounce, timer))
             return;
 
+        _switchGate.InvalidateReads();
+        _reads.ClearPending();
         timer.Stop();
         timer.Start();
     }
 
-    private async Task PollLoop(int generation, CancellationTokenSource cancellation)
+    // Both timers run on the dispatcher. Only the shell call leaves it, so
+    // validation and switching happen together without a round trip via IPC.
+    private async void CheckSelection()
     {
-        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1.5));
+        if (!_isRunning || !_reads.Request(_switchGate.BeginRead(), out var version))
+            return;
 
-        try
+        do
         {
-            while (await timer.WaitForNextTickAsync(cancellation.Token).ConfigureAwait(false))
+            try
             {
-                if (!_isRunning ||
-                    generation != Volatile.Read(ref _pollGeneration))
+                var path = await Task.Run(GetSelectionSafe);
+                if (_isRunning && !string.IsNullOrEmpty(path))
                 {
-                    break;
+                    var manager = ViewWindowManager.GetInstance();
+                    if (!string.IsNullOrEmpty(manager.PreviewedPath) &&
+                        _switchGate.ShouldDispatch(version, path, manager.PreviewedPath, Environment.TickCount64))
+                        manager.SwitchPreview(path);
                 }
-
-                CheckSelection();
             }
-        }
-        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
-        {
-            // Expected when the preview closes.
-        }
-        finally
-        {
-            lock (_sync)
+            catch (Exception e)
             {
-                if (ReferenceEquals(_pollCancellation, cancellation))
-                    _pollCancellation = null;
+                Debug.WriteLine(e);
             }
-
-            cancellation.Dispose();
-        }
-    }
-
-    private void CheckSelection()
-    {
-        if (!_isRunning)
-            return;
-
-        var readVersion = _switchGate.BeginRead();
-        var path = GetSelectionSafe();
-        if (string.IsNullOrEmpty(path))
-            return;
-
-        if (!_isRunning)
-            return;
-
-        if (_switchGate.ShouldDispatch(
-                readVersion, path, ViewWindowManager.GetInstance().PreviewedPath,
-                Environment.TickCount64))
-        {
-            PipeServerManager.SendMessage(PipeMessages.Switch, path);
-        }
+        } while (_reads.Complete(out version));
     }
 
     /// <summary>

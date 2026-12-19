@@ -75,6 +75,11 @@ public class ViewWindowManager : IDisposable
         if (Helpers.StartupWarmUp.IsEnabled)
             _session.Started();
 
+        // A released tray process has no active session. Leave XAML, bindings and
+        // window resources unloaded until a valid preview actually needs them.
+        if (StartupWarmUp.IsColdIdle)
+            return;
+
         // v3.40.0 used to build the window here, inside RunListener, so the first
         // preview of a session would never wait for it.
         // v6.1.1: measurement showed that construction is ~170 ms on its own and
@@ -158,8 +163,8 @@ public class ViewWindowManager : IDisposable
         if (string.IsNullOrEmpty(_invokedPath))
             return;
 
-        var window = EnsureViewerWindow();
-        if (!window.IsVisible)
+        var window = CurrentViewerWindow;
+        if (window?.IsVisible != true)
             return;
 
         // if the current focus is in Desktop or explorer windows, just close the preview window and leave the task to System.
@@ -187,8 +192,8 @@ public class ViewWindowManager : IDisposable
         if (string.IsNullOrEmpty(_invokedPath))
             return;
 
-        var window = EnsureViewerWindow();
-        if (!window.IsVisible)
+        var window = CurrentViewerWindow;
+        if (window?.IsVisible != true)
             return;
 
         StopFocusMonitor();
@@ -198,7 +203,8 @@ public class ViewWindowManager : IDisposable
 
     public void TogglePreview(string path = null, string options = null)
     {
-        if (string.IsNullOrEmpty(path))
+        var fromShell = string.IsNullOrEmpty(path);
+        if (fromShell)
             path = NativeMethods.QuickLookNext.GetCurrentSelection();
 
         if (!string.IsNullOrEmpty(options))
@@ -213,18 +219,18 @@ public class ViewWindowManager : IDisposable
             if (hasActivePreview)
                 ClosePreview();
             else
-                InvokePreview(path);
+                InvokePreviewCore(path, true, fromShell);
         }
     }
 
-    private void RunFocusMonitor()
+    private void RunFocusMonitor(string selection = null)
     {
         // v1.2.14 test hook: automated benches can disable the selection-follow
         // polling (it otherwise reacts to Explorer's current selection).
         if (App.DisableFocusMonitor)
             return;
 
-        FocusMonitor.GetInstance().Start();
+        FocusMonitor.GetInstance().Start(selection);
     }
 
     private void StopFocusMonitor()
@@ -243,8 +249,8 @@ public class ViewWindowManager : IDisposable
 
     public void SwitchPreview(string path = null)
     {
-        var window = EnsureViewerWindow();
-        if (!window.IsVisible)
+        var window = CurrentViewerWindow;
+        if (window?.IsVisible != true)
             return;
 
         if (string.IsNullOrEmpty(path))
@@ -302,16 +308,18 @@ public class ViewWindowManager : IDisposable
         InvokePreviewCore(path, coalesceSelectionBurst: true);
     }
 
-    private void InvokePreviewCore(string path, bool coalesceSelectionBurst)
+    private void InvokePreviewCore(string path, bool coalesceSelectionBurst, bool fromShell = false)
     {
         if (string.IsNullOrEmpty(path))
+        {
+            fromShell = true;
             path = NativeMethods.QuickLookNext.GetCurrentSelection();
+        }
 
         if (string.IsNullOrEmpty(path))
             return;
 
-        var window = EnsureViewerWindow();
-        if (window.IsVisible && path == _invokedPath)
+        if (CurrentViewerWindow?.IsVisible == true && path == _invokedPath)
             return;
 
         var isDirectory = Directory.Exists(path);
@@ -328,6 +336,7 @@ public class ViewWindowManager : IDisposable
         Helpers.PreviewWarmUp.NotePreviewRequested();
         App.RecordPreviewPhase("request", path);
 
+        var window = EnsureViewerWindow();
         var switching = window.IsVisible && !string.IsNullOrEmpty(_invokedPath);
         if (switching)
             window.QuiescePreview();
@@ -339,7 +348,7 @@ public class ViewWindowManager : IDisposable
         _invokedPath = path;
         var request = _requests.Begin();
 
-        RunFocusMonitor();
+        RunFocusMonitor(fromShell ? path : null);
 
         // v3.31.0: matching can mean loading plugin assemblies (the first
         // preview of a format handled by a rarely-used built-in). FindMatchAsync
@@ -500,8 +509,8 @@ public class ViewWindowManager : IDisposable
             return;
         }
 
-        var window = EnsureViewerWindow();
-        if (!window.IsVisible || string.IsNullOrEmpty(_invokedPath))
+        var window = CurrentViewerWindow;
+        if (window?.IsVisible != true || string.IsNullOrEmpty(_invokedPath))
             return;
 
         Helpers.PreviewWarmUp.NotePreviewRequested();
@@ -520,8 +529,8 @@ public class ViewWindowManager : IDisposable
             return;
         }
 
-        var window = EnsureViewerWindow();
-        if (!window.IsVisible)
+        var window = CurrentViewerWindow;
+        if (window?.IsVisible != true)
             return;
 
         window.ToggleFullscreen();

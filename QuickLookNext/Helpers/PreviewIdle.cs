@@ -13,10 +13,12 @@ internal sealed class PreviewIdle
     internal static readonly PreviewIdle Shared = new();
     private readonly LatestPreviewRequest _idle = new();
     private int _active;
+    private bool _hadPreview;
 
     internal void Open()
     {
         _idle.Invalidate();
+        _hadPreview = true;
         _active++;
     }
 
@@ -27,10 +29,19 @@ internal sealed class PreviewIdle
         return _idle.Begin();
     }
 
-    internal async Task ReleaseWhenIdleAsync(Dispatcher dispatcher)
+    internal Task ReleaseWhenIdleAsync(Dispatcher dispatcher) =>
+        Close() is { } token ? ReleaseAsync(dispatcher, token) : Task.CompletedTask;
+
+    // Sample panels can populate caches even when no real window ever opened.
+    // Never postpone a real close deadline or release a live preview's caches.
+    internal CancellationToken? BeginWarmUpRelease() =>
+        _active == 0 && !_hadPreview ? _idle.Begin() : null;
+
+    internal Task AfterWarmUpAsync(Dispatcher dispatcher) =>
+        BeginWarmUpRelease() is { } token ? ReleaseAsync(dispatcher, token) : Task.CompletedTask;
+
+    private static async Task ReleaseAsync(Dispatcher dispatcher, CancellationToken token)
     {
-        if (Close() is not { } token)
-            return;
         try
         {
             await Task.Delay(TimeSpan.FromSeconds(20), token).ConfigureAwait(false);
@@ -43,7 +54,7 @@ internal sealed class PreviewIdle
                 // Collect once after the burst, never on every file switch.
                 _ = Task.Run(() =>
                 {
-                    if (!token.IsCancellationRequested && GC.GetGCMemoryInfo().HeapSizeBytes >= 64 * PreviewCaches.MiB)
+                    if (!token.IsCancellationRequested && GC.GetTotalMemory(false) >= 64 * PreviewCaches.MiB)
                         GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
                 }, token);
             }, DispatcherPriority.ApplicationIdle, token);

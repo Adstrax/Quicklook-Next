@@ -56,6 +56,26 @@ internal static class StaticImageIntegrity
     private static readonly byte[] TiffBigEndianSignature = [(byte)'M', (byte)'M'];
     private static readonly byte[] IsoFtypType = [(byte)'f', (byte)'t', (byte)'y', (byte)'p'];
 
+    // A layout hint only. The normal container check and pixel decode still run.
+    internal static bool TryReadPngSize(Stream stream, out int width, out int height)
+    {
+        width = height = 0;
+        Span<byte> header = stackalloc byte[33];
+        if (stream.ReadAtLeast(header, header.Length, false) != header.Length ||
+            !header.StartsWith(PngSignature) ||
+            BinaryPrimitives.ReadUInt32BigEndian(header[8..]) != 13 ||
+            !header.Slice(12, 4).SequenceEqual("IHDR"u8))
+            return false;
+
+        int w = BinaryPrimitives.ReadInt32BigEndian(header[16..]);
+        int h = BinaryPrimitives.ReadInt32BigEndian(header[20..]);
+        if (w <= 0 || h <= 0)
+            return false;
+        width = w;
+        height = h;
+        return true;
+    }
+
     public static void Validate(string path, CancellationToken token = default)
     {
         if (string.IsNullOrWhiteSpace(path))
