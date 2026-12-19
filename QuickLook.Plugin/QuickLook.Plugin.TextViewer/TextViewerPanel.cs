@@ -52,10 +52,10 @@ public partial class TextViewerPanel : TextEditor, IDisposable, QuickLook.Common
     private bool _decolorizerAdded;
 
     /// <summary>Maximum number of characters allowed on a single line before it is truncated.</summary>
-    private const int MAX_LINE_LENGTH = 10000;
+    private const int MAX_LINE_LENGTH = TextLines.Limit;
 
     /// <summary>Marker appended at the end of a truncated line to indicate omitted content.</summary>
-    private const string ELLIPSIS = "⁞⁞[TRUNCATED]⁞⁞";
+    private const string ELLIPSIS = TextLines.Marker;
 
     static TextViewerPanel()
     {
@@ -227,79 +227,6 @@ public partial class TextViewerPanel : TextEditor, IDisposable, QuickLook.Common
     }
 
     /// <summary>
-    /// Pre-processes the raw text on the background thread before handing it to AvalonEdit.
-    /// Any line longer than <see cref="MAX_LINE_LENGTH"/> is hard-truncated: the excess characters are
-    /// replaced with <see cref="ELLIPSIS"/> directly in the string, so the syntax highlighter and
-    /// WPF word-wrap logic never see the original long content.
-    /// </summary>
-    /// <param name="text">The decoded file text. Modified in-place when truncation occurs.</param>
-    /// <returns>
-    /// <see langword="true"/> when at least one line was shortened; used to decide whether to
-    /// install <see cref="TruncatedLineDecolorizer"/>.
-    /// </returns>
-    private static bool TruncateLongLinesInText(ref string text)
-    {
-        // Fast-path: if the whole text is shorter than the limit, no line can exceed it.
-        if (text.Length <= MAX_LINE_LENGTH)
-            return false;
-
-        bool found = false;
-        var sb = new System.Text.StringBuilder(text.Length);
-        int lineStart = 0;
-
-        for (int i = 0; i < text.Length; i++)
-        {
-            char c = text[i];
-            if (c == '\r' || c == '\n')
-            {
-                int lineLen = i - lineStart;
-                if (lineLen > MAX_LINE_LENGTH)
-                {
-                    // Keep only the first (MAX_LINE_LENGTH - ELLIPSIS.Length) chars,
-                    // then append the marker so the total stays at MAX_LINE_LENGTH.
-                    sb.Append(text, lineStart, MAX_LINE_LENGTH - ELLIPSIS.Length);
-                    sb.Append(ELLIPSIS);
-                    found = true;
-                }
-                else
-                {
-                    sb.Append(text, lineStart, lineLen);
-                }
-
-                sb.Append(c);
-                // Consume the LF that follows a CR so we don't double-count it.
-                if (c == '\r' && i + 1 < text.Length && text[i + 1] == '\n')
-                {
-                    i++;
-                    sb.Append('\n');
-                }
-                lineStart = i + 1;
-            }
-        }
-
-        // Handle the last line when there is no trailing newline.
-        if (lineStart < text.Length)
-        {
-            int lineLen = text.Length - lineStart;
-            if (lineLen > MAX_LINE_LENGTH)
-            {
-                sb.Append(text, lineStart, MAX_LINE_LENGTH - ELLIPSIS.Length);
-                sb.Append(ELLIPSIS);
-                found = true;
-            }
-            else
-            {
-                sb.Append(text, lineStart, lineLen);
-            }
-        }
-
-        if (found)
-            text = sb.ToString();
-
-        return found;
-    }
-
-    /// <summary>
     /// Runs after the syntax highlighter to strip all coloring from truncated lines.
     /// A line is considered truncated when its last characters match <see cref="ELLIPSIS"/>.
     /// Resetting the foreground to the editor's base color effectively removes
@@ -380,7 +307,8 @@ public partial class TextViewerPanel : TextEditor, IDisposable, QuickLook.Common
                     bytes = Encoding.UTF8.GetBytes(transferred);
                 else
                 {
-                    using var stream = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                    using var stream = new FileStream(path, FileMode.Open, FileAccess.Read,
+                        FileShare.ReadWrite | FileShare.Delete, 1, FileOptions.SequentialScan);
                     (bytes, fileTooLong) = TextPreviewReader.Read(stream, request);
                 }
             }
@@ -404,7 +332,7 @@ public partial class TextViewerPanel : TextEditor, IDisposable, QuickLook.Common
             request.ThrowIfCancellationRequested();
 
             // Truncate overly long lines to prevent crashes and lag
-            bool hasLongLines = TruncateLongLinesInText(ref text);
+            bool hasLongLines = TextLines.Truncate(ref text, request);
 
             request.ThrowIfCancellationRequested();
             var doc = new TextDocument(text);

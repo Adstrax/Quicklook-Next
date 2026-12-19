@@ -7,6 +7,18 @@ namespace QuickLook.Tests;
 
 internal class TextPreviewReaderTests
 {
+    public void OnlyRewritesOversizedLinesAndKeepsLineBreaks()
+    {
+        string line = new('x', TextLines.Limit);
+        string text = line + "\r\n" + line;
+        Assert.True(!TextLines.Truncate(ref text, default), "exact limit");
+        string prefix = line[..(TextLines.Limit - TextLines.Marker.Length)];
+        text = line + "x\r\nshort\r" + line + "\n" + prefix[..^1] + "😀" + line;
+        Assert.True(TextLines.Truncate(ref text, default), "oversized lines");
+        Assert.Equal(prefix + TextLines.Marker + "\r\nshort\r" + line + "\n" +
+            prefix[..^1] + TextLines.Marker, text, "line endings and surrogate pair");
+    }
+
     public void CapsLargeLogsWithoutReadingPastTheLimit()
     {
         using var log = new MemoryStream(new byte[TextPreviewReader.Limit + 1]);

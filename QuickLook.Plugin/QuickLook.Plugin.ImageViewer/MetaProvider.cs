@@ -16,6 +16,7 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 using ImageMagick;
+using QuickLook.Plugin.ImageViewer.Helpers;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -33,6 +34,7 @@ public partial class MetaProvider
     private readonly object _lock = new();
     private SortedDictionary<string, (string, string)> _cache = []; // [key, [label, value]]
     private Size? _pingSize;
+    private Orientation? _orientation;
 
     private readonly string _path;
 
@@ -110,6 +112,13 @@ public partial class MetaProvider
 
             if (_pingSize.HasValue)
                 return _pingSize.Value;
+
+            var dimensions = JpegDimensions.Read(_path);
+            if (dimensions != 0)
+            {
+                _pingSize = new Size(dimensions >> 16, dimensions & 0xffff);
+                return _pingSize.Value;
+            }
 
             // v6.1.1: probe with the decoder the panel itself uses (WIC). Magick.NET
             // is a large native library; loading it here just to learn the size cost
@@ -190,7 +199,9 @@ public partial class MetaProvider
 
     public Orientation GetOrientation()
     {
-        return (Orientation)NativeMethods.GetOrientation(_path);
+        // MetaProvider belongs to one preview. Do not retain orientation across file changes.
+        lock (_lock)
+            return _orientation ??= (Orientation)NativeMethods.GetOrientation(_path);
     }
 }
 

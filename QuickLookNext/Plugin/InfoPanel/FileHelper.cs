@@ -16,7 +16,6 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 using System;
-using System.Collections.Generic;
 using System.IO;
 
 namespace QuickLook.Plugin.InfoPanel;
@@ -38,46 +37,5 @@ public static class FileHelper
         {
             // ignored
         }
-    }
-
-    public static void CountFolder(string root, ref bool stop, out long totalDirs, out long totalFiles,
-        out long totalSize)
-    {
-        totalDirs = totalFiles = totalSize = 0L;
-
-        var stack = new Stack<DirectoryInfo>();
-        stack.Push(new DirectoryInfo(root));
-
-        //totalDirs++; // self
-
-        do
-        {
-            if (stop)
-                break;
-
-            var pos = stack.Pop();
-
-            try
-            {
-                // process files in current directory
-                foreach (var file in pos.EnumerateFiles())
-                {
-                    totalFiles++;
-                    totalSize += file.Length;
-                }
-
-                // then push all sub-directories
-                foreach (var dir in pos.EnumerateDirectories())
-                {
-                    totalDirs++;
-                    stack.Push(dir);
-                }
-            }
-            catch (Exception)
-            {
-                totalDirs++;
-                //pos = stack.Pop();
-            }
-        } while (stack.Count != 0);
     }
 }

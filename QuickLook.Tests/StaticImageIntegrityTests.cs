@@ -57,6 +57,46 @@ internal sealed class StaticImageIntegrityTests
             "a chunk length may not extend beyond the file");
     }
 
+    public void HeaderDimensionsSupportProgressiveAndSkipEmbeddedFrames()
+    {
+        foreach (byte marker in new byte[] { 0xC0, 0xC1, 0xC2 })
+        {
+            byte[] bytes = [255, 216, 255, 225, 0, 6, 255, 192, 255, 217,
+                255, 255, marker, 0, 11, 8, 1, 2, 3, 4, 1, 1, 17, 0];
+            Assert.Equal(0x03040102u, JpegDimensions.Parse(bytes), "stored width and height");
+            for (int i = 0; i < bytes.Length; i++)
+                Assert.Equal(0u, JpegDimensions.Parse(bytes.AsSpan(0, i)), "partial frame falls back");
+        }
+    }
+
+    public void PhoneHeaderBeyondMultipleMetadataBlocks()
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"测试 {Guid.NewGuid():N}.JPG");
+        try
+        {
+            using (var file = File.Create(path))
+            {
+                file.Write([255, 216]);
+                for (int i = 0; i < 5; i++)
+                    file.Write(JpegSegment(0xE6, 65404));
+                file.Write([255, 192, 0, 11, 8, 0x11, 0x10, 7, 0x40, 1, 1, 17, 0]);
+            }
+            if (Environment.GetEnvironmentVariable("QL_JPEG_SIZE") != "wic")
+                Assert.Equal((1856u << 16) | 4368u, JpegDimensions.Read(path), "large APP payloads skipped");
+            Assert.True(StaticImageIntegrity.IsObviouslyTruncated(new MemoryStream(File.ReadAllBytes(path)), ".jpg"),
+                "dimension hint does not replace integrity validation");
+        }
+        finally { File.Delete(path); }
+    }
+
+    public void UnknownOrMalformedJpegDimensionsDeferToDecoder()
+    {
+        Assert.Equal(0u, JpegDimensions.Parse([255, 216, 255, 225, 0, 1]), "bad segment length");
+        Assert.Equal(0u, JpegDimensions.Parse([255, 216, 255, 218, 0, 2]), "scan before frame");
+        Assert.Equal(0u, JpegDimensions.Parse([255, 216, 255, 192, 0, 11, 8, 0, 0, 3, 4, 1, 1, 17, 0]), "zero height");
+        Assert.Equal(0u, JpegDimensions.Parse([255, 216, 255, 192, 0, 11, 8, 1, 2, 3, 4, 3, 1, 17, 0]), "component mismatch");
+    }
+
     public void CompleteJpegIsAccepted()
     {
         using var stream = new MemoryStream([

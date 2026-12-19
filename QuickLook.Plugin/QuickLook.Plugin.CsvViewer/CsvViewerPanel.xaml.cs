@@ -15,13 +15,11 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-using CsvHelper;
 using QuickLook.Common.Plugin;
 using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
-using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
@@ -30,7 +28,6 @@ using System.Windows.Controls.Primitives;
 using System.Windows.Data;
 using System.Windows.Input;
 using System.Windows.Media;
-using UtfUnknown;
 
 namespace QuickLook.Plugin.CsvViewer;
 
@@ -70,7 +67,7 @@ public partial class CsvViewerPanel : UserControl
     {
         ResetView();
 
-        var rows = await Task.Run(() => ParseFile(path, cancellationToken), cancellationToken);
+        var rows = await Task.Run(() => CsvPreviewReader.ParseFile(path, cancellationToken), cancellationToken);
 
         if (cancellationToken.IsCancellationRequested)
             return;
@@ -120,51 +117,6 @@ public partial class CsvViewerPanel : UserControl
         messageLabel.Visibility = Visibility.Collapsed;
     }
 
-    private static List<string[]> ParseFile(string path, CancellationToken cancellationToken)
-    {
-        const int limit = 10000;
-        var rows = new List<string[]>();
-
-        var encoding = CharsetDetector.DetectFromFile(path).Detected?.Encoding ??
-                       Encoding.Default;
-
-        using var sr = new StreamReader(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite), encoding);
-
-        // Use fixed delimiters for known extensions to avoid mis-detection on small samples.
-        var extension = Path.GetExtension(path);
-        char? delimiter = extension.Equals(".tsv", StringComparison.OrdinalIgnoreCase)
-            ? '\t'
-            : extension.Equals(".psv", StringComparison.OrdinalIgnoreCase)
-                ? '|'
-                : null;
-
-        var options = new CsvReaderOptions
-        {
-            HasHeader = false,
-            Separator = delimiter,
-            Encoding = encoding,
-        };
-
-        using var parser = CsvReader.Create(sr, options);
-        var i = 0;
-        while (parser.Read())
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-
-            var row = parser.Current.ToArray();
-            row = Concat([$"{i++ + 1}".PadLeft(6)], row);
-
-            if (i > limit)
-            {
-                rows.Add([.. Enumerable.Repeat("...", row.Length)]);
-                break;
-            }
-
-            rows.Add(row);
-        }
-
-        return rows;
-    }
 
     private void SetupColumnBinding(int rowLength)
     {
@@ -430,15 +382,5 @@ public partial class CsvViewerPanel : UserControl
         }
 
         return brush;
-    }
-
-    public static T[] Concat<T>(T[] x, T[] y)
-    {
-        if (x == null) throw new ArgumentNullException("x");
-        if (y == null) throw new ArgumentNullException("y");
-        var oldLen = x.Length;
-        Array.Resize(ref x, x.Length + y.Length);
-        Array.Copy(y, 0, x, oldLen, y.Length);
-        return x;
     }
 }

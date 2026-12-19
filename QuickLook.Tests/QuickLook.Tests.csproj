@@ -99,6 +99,7 @@
         <Compile Include="..\QuickLook.Plugin\QuickLook.Plugin.ImageViewer\AnimatedImage\ImageLoadFailurePolicy.cs">
             <Link>ImageLoadFailurePolicy.cs</Link>
         </Compile>
+        <Compile Include="..\QuickLook.Plugin\QuickLook.Plugin.ImageViewer\Helpers\JpegDimensions.cs" />
         <Compile Include="..\QuickLook.Plugin\QuickLook.Plugin.ImageViewer\Helpers\StaticImageIntegrity.cs">
             <Link>StaticImageIntegrity.cs</Link>
         </Compile>
