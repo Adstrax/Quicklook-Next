@@ -336,10 +336,13 @@ public class ViewWindowManager : IDisposable
         Helpers.PreviewWarmUp.NotePreviewRequested();
         App.RecordPreviewPhase("request", path);
 
-        // After idle release, overlap discovery with construction of the first window.
-        if (StartupWarmUp.IsColdIdle)
-            PluginManager.GetInstance();
-
+        // Only a cold first request has no window and no switch delay. Begin the
+        // cancellable scan now, then build XAML on this dispatcher in parallel.
+        var cold = StartupWarmUp.IsColdIdle && CurrentViewerWindow == null;
+        var request = cold ? _requests.Begin() : default;
+        var earlyMatch = cold
+            ? PluginManager.GetInstance().FindMatchAsync(path, request, overlapWindowCreation: true)
+            : null;
         var window = EnsureViewerWindow();
         var switching = window.IsVisible && !string.IsNullOrEmpty(_invokedPath);
         var settleDelayMs = switching && coalesceSelectionBurst
@@ -349,7 +352,8 @@ public class ViewWindowManager : IDisposable
             window.QuiescePreview();
 
         _invokedPath = path;
-        var request = _requests.Begin();
+        if (!cold)
+            request = _requests.Begin();
 
         RunFocusMonitor(fromShell ? path : null);
 
@@ -357,7 +361,7 @@ public class ViewWindowManager : IDisposable
         // preview of a format handled by a rarely-used built-in). FindMatchAsync
         // moves that work to the thread pool; the common case still completes
         // synchronously, so nothing about a normal preview changes.
-        _ = BeginShowAsync(path, request, settleDelayMs);
+        _ = BeginShowAsync(path, request, settleDelayMs, earlyMatch);
     }
 
     /// <summary>
@@ -365,7 +369,8 @@ public class ViewWindowManager : IDisposable
     /// preview. A request that was superseded while the plugin search ran is
     /// dropped, and a failing search is reported like a failing plugin.
     /// </summary>
-    private async Task BeginShowAsync(string path, CancellationToken request, int settleDelayMs = 0)
+    private async Task BeginShowAsync(string path, CancellationToken request, int settleDelayMs = 0,
+        Task<IViewer> earlyMatch = null)
     {
         IViewer matchedPlugin;
         try
@@ -373,8 +378,8 @@ public class ViewWindowManager : IDisposable
             if (settleDelayMs > 0)
                 await Task.Delay(settleDelayMs, request).ConfigureAwait(true);
 
-            request.ThrowIfCancellationRequested();
-            matchedPlugin = await PluginManager.GetInstance().FindMatchAsync(path, request).ConfigureAwait(true);
+            matchedPlugin = await (earlyMatch ?? PluginManager.GetInstance().FindMatchAsync(path, request))
+                .ConfigureAwait(true);
         }
         catch (OperationCanceledException) when (request.IsCancellationRequested)
         {
@@ -611,6 +616,7 @@ public class ViewWindowManager : IDisposable
 
 private void InitNewViewerWindow()
 {
+    App.RecordStartupPhase("before-viewer-window-ctor");
     _viewerWindow = new ViewerWindow();
     App.RecordStartupPhase("after-viewer-window-ctor");
     _viewerWindow.Closed += (sender, e) =>

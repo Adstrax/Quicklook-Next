@@ -118,10 +118,10 @@ internal static class PreviewWarmUp
     /// is what started the preparation, that preview is the thing that must not compete
     /// with it.
     /// </summary>
-    private static readonly TimeSpan FirstDelay = TimeSpan.FromSeconds(1);
+    private static readonly TimeSpan FirstDelay = TimeSpan.FromMilliseconds(600);
 
     /// <summary>Pause between two families, so input is never held up for long.</summary>
-    private static readonly TimeSpan BetweenFamilies = TimeSpan.FromMilliseconds(500);
+    private static readonly TimeSpan BetweenFamilies = TimeSpan.FromSeconds(1);
 
     /// <summary>
     /// How long a single family may take. The panels load their content
@@ -289,7 +289,7 @@ internal static class PreviewWarmUp
         while (true)
         {
             await YieldToDispatcherAsync(DispatcherPriority.Background);
-            var delay = QuietDelayMs(Environment.TickCount64, Volatile.Read(ref _lastPreviewRequestMs));
+            var delay = RemainingQuietDelayMs;
             if (delay > 0)
             {
                 await Task.Delay(delay);
@@ -303,6 +303,9 @@ internal static class PreviewWarmUp
             // Opening a preview restarted the quiet period.
         }
     }
+
+    internal static int RemainingQuietDelayMs =>
+        QuietDelayMs(Environment.TickCount64, Volatile.Read(ref _lastPreviewRequestMs));
 
     internal static int QuietDelayMs(long now, long lastRequest) =>
         lastRequest == 0 ? 0 : (int)Math.Clamp(PreviewQuiet.TotalMilliseconds - (now - lastRequest),
@@ -367,6 +370,16 @@ internal static class PreviewWarmUp
 
     private static async Task WarmOneAsync(string pluginName)
     {
+        // ZIP construction and temp-file I/O can stall input. Check again once
+        // the sample is ready, since a real request may have arrived meanwhile.
+        var sample = await Task.Run(() => WarmUpSamples.Create(Families[pluginName]));
+        if (sample == null)
+            return;
+
+        await WaitForPreviewQuietAsync();
+        if (!NeedsSample(pluginName))
+            return;
+
         var host = ViewWindowManager.GetInstance().CurrentViewerWindow;
         if (host == null)
             return;
@@ -393,10 +406,6 @@ internal static class PreviewWarmUp
             return;
 
         manager.EnsurePluginReady(plugin);
-
-        var sample = WarmUpSamples.Create(Families[pluginName]);
-        if (sample == null)
-            return;
 
         // A throwaway context: the panel is built and thrown away, so nothing is
         // ever attached to (or shown in) the real preview window.

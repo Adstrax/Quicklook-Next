@@ -68,7 +68,7 @@ public partial class ViewerWindow
 
         timing.Restart();
         // Revealing the transparent warm window already schedules a WPF render.
-        this.MoveWindow(newRect.Left, newRect.Top, newRect.Width, newRect.Height, repaint: !_warmShown);
+        this.MoveWindow(newRect.Left, newRect.Top, newRect.Width, newRect.Height, repaint: IsVisible && !_warmShown);
         var moveMs = timing.Elapsed.TotalMilliseconds;
 
         if (App.IsTimingEnabled)

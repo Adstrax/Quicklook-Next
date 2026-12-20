@@ -33,8 +33,11 @@ using ImageMagick;
 
 namespace QuickLook.Plugin.ImageViewer;
 
-public sealed partial class Plugin : IViewer, IMoreMenu, IPreviewQuiesce
+public sealed partial class Plugin : IViewer, IMoreMenu, IPreviewQuiesce, IPreShowLayout
 {
+    bool IPreShowLayout.NeedsMonitorColorProfile =>
+        SettingHelper.Get("UseColorProfile", false, "QuickLook.Plugin.ImageViewer");
+
     private static readonly HashSet<string> WellKnownExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
         ".apng", ".ari", ".arw", ".avif", ".ani",

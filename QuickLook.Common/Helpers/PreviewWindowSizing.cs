@@ -41,6 +41,13 @@ namespace QuickLook.Common.Helpers;
 /// </summary>
 public static class PreviewWindowSizing
 {
+    /// <summary>Only measured, unblocked content may bypass the hidden first layout.</summary>
+    public static bool CanShowMeasured(Plugin.ContextObject context) =>
+        !context.IsBlocked && context.FitMinimumWindowToContent &&
+        context.PreferredSize != Plugin.ContextObject.DefaultPreviewSize &&
+        context.PreferredSize.Width > 0 && context.PreferredSize.Height > 0 &&
+        double.IsFinite(context.PreferredSize.Width) && double.IsFinite(context.PreferredSize.Height);
+
     /// <summary>
     /// Very thin long images need a readable short edge, but filling the entire desktop makes
     /// them look like a full-screen window with a tiny picture inside. Thirty percent of the

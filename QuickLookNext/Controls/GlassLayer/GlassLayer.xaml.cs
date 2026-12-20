@@ -36,6 +36,8 @@ public partial class GlassLayer : UserControl
 
         LayoutUpdated += (sender, e) =>
         {
+            if (!IsVisible || GlassVisibility != Visibility.Visible)
+                return;
             BindingOperations.GetBindingExpressionBase(brush, TileBrush.ViewboxProperty)?.UpdateTarget();
         };
     }

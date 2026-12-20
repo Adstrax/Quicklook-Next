@@ -35,6 +35,21 @@ namespace QuickLook.Tests;
 /// </summary>
 internal class PreviewWindowSizingTests
 {
+    public void ColdShowRequiresAnUnblockedMeasuredSize()
+    {
+        var context = new ContextObject { FitMinimumWindowToContent = true };
+        Assert.False(PreviewWindowSizing.CanShowMeasured(context), "placeholder");
+        context.PreferredSize = new Size(0, 50);
+        Assert.False(PreviewWindowSizing.CanShowMeasured(context), "empty width");
+        context.PreferredSize = new Size(280, 616);
+        Assert.True(PreviewWindowSizing.CanShowMeasured(context), "measured portrait");
+        context.IsBlocked = true;
+        Assert.False(PreviewWindowSizing.CanShowMeasured(context), "blocked");
+        context.IsBlocked = false;
+        context.FitMinimumWindowToContent = false;
+        Assert.False(PreviewWindowSizing.CanShowMeasured(context), "ordinary layout");
+    }
+
     // 3840x2160 at 250% - the laptop panel, in DIP.
     private static readonly Size Screen4KAt250 = new(3840 / 2.5, 2160 / 2.5);
 

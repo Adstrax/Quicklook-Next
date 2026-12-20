@@ -696,7 +696,7 @@ public partial class App : Application
         {
             MessageBoxPatcher.Initialize();
             RecordStartupPhase("messagebox-patch-done");
-        }, "MessageBox patch");
+        }, "MessageBox patch", waitForPreviewQuiet: true);
         RecordStartupPhase("after-messagebox-patch-deferred");
     }
 
@@ -1046,7 +1046,7 @@ public partial class App : Application
     /// Runs best-effort startup work after a delay and skips it when the application is
     /// already exiting. Exceptions are logged instead of escaping an unobserved task.
     /// </summary>
-    private void RunAfterDelay(TimeSpan delay, Action action, string operation)
+    private void RunAfterDelay(TimeSpan delay, Action action, string operation, bool waitForPreviewQuiet = false)
     {
         _ = Task.Run(async () =>
         {
@@ -1054,6 +1054,12 @@ public partial class App : Application
             try
             {
                 await Task.Delay(delay, token).ConfigureAwait(false);
+                if (waitForPreviewQuiet)
+                {
+                    int remaining;
+                    while ((remaining = PreviewWarmUp.RemainingQuietDelayMs) > 0)
+                        await Task.Delay(remaining, token).ConfigureAwait(false);
+                }
                 token.ThrowIfCancellationRequested();
                 action();
             }

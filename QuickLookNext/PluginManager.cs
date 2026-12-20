@@ -364,11 +364,41 @@ public sealed class PluginManager
     /// - a match among the already loaded plugins - completes synchronously, so
     /// previews behave exactly as before.
     /// </summary>
-    internal async Task<IViewer> FindMatchAsync(string path, CancellationToken cancellation = default)
+    internal async Task<IViewer> FindMatchAsync(string path, CancellationToken cancellation = default,
+        bool overlapWindowCreation = false)
     {
         if (string.IsNullOrEmpty(path))
             return null;
 
+        IViewer matched;
+        if (overlapWindowCreation)
+        {
+            // Discovery publishes the user-plugin flag with the immutable registry.
+            // Keep third-party CanHandle calls on their usual dispatcher.
+            var scan = await Task.Run(async () =>
+            {
+                await _loadGate.Discovery.WaitAsync(cancellation).ConfigureAwait(false);
+                if (_hasUserPlugins)
+                    return (Scanned: false, Match: (IViewer)null);
+                var match = await ScanAsync(path, cancellation).ConfigureAwait(false);
+                App.RecordPreviewPhase("cold-scan-done", path);
+                return (Scanned: true, Match: match);
+            }, cancellation);
+            matched = scan.Scanned ? scan.Match : await ScanAsync(path, cancellation);
+        }
+        else
+            matched = await ScanAsync(path, cancellation);
+
+        cancellation.ThrowIfCancellationRequested();
+        var selected = matched ?? DefaultPlugin;
+        if (_initStates.TryGetValue(selected, out var state) && !state.Done.Task.IsCompleted)
+            await state.Done.Task.WaitAsync(cancellation);
+        cancellation.ThrowIfCancellationRequested();
+        return PrepareResult(matched);
+    }
+
+    private async Task<IViewer> ScanAsync(string path, CancellationToken cancellation)
+    {
         IViewer matched;
         await _loadGate.EnterAsync(cancellation);
         try
@@ -384,12 +414,7 @@ public sealed class PluginManager
             _loadGate.Exit();
         }
 
-        cancellation.ThrowIfCancellationRequested();
-        var selected = matched ?? DefaultPlugin;
-        if (_initStates.TryGetValue(selected, out var state) && !state.Done.Task.IsCompleted)
-            await state.Done.Task.WaitAsync(cancellation);
-        cancellation.ThrowIfCancellationRequested();
-        return PrepareResult(matched);
+        return matched;
     }
 
     /// <summary>
@@ -708,6 +733,8 @@ public sealed class PluginManager
         timer.Restart();
     }
 
+    private bool _hasUserPlugins;
+
     private void LoadPluginsCore()
     {
         List<IViewer> loaded = null;
@@ -730,6 +757,7 @@ public sealed class PluginManager
             var discovered = new List<(long Seq, IViewer Plugin)>();
             var pendingLazy = new List<(long Seq, string Path)>();
             LoadPlugins(App.UserPluginPath, discovered, pendingLazy);
+            _hasUserPlugins = discovered.Count != 0 || pendingLazy.Count != 0;
             LoadPlugins(Path.Combine(App.AppPath, @"QuickLook.Plugin\"), discovered, pendingLazy);
             pendingLazy.Sort(static (a, b) => a.Seq.CompareTo(b.Seq));
             discovered.Sort(static (a, b) =>

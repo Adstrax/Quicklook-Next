@@ -5,7 +5,6 @@
         xmlns:controls="clr-namespace:QuickLookNext.Controls"
         xmlns:converters="clr-namespace:QuickLookNext.Converters"
         xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
-        xmlns:glassLayer="clr-namespace:QuickLookNext.Controls.GlassLayer"
         xmlns:i="http://schemas.microsoft.com/xaml/behaviors"
         xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
         xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
@@ -42,6 +41,27 @@
                                  To="1"
                                  Duration="0:0:0.12" />
             </Storyboard>
+            <!-- v1.2.14: in-process spinner. The previous BusyDecorator rendered
+                 through a separate-thread HostVisual; combined with the old
+                 "hide content while busy" binding this produced the gray
+                 loading area during preview switches. -->
+            <busyDecorator:SpinIcon x:Key="BusySpinner"
+                                    HorizontalAlignment="Center"
+                                    VerticalAlignment="Center"
+                                    IsHitTestVisible="False"
+                                    FontFamily="{StaticResource SegoeFluent}"
+                                    FontSize="30"
+                                    Foreground="{DynamicResource TextFillColorPrimaryBrush}"
+                                    Opacity="0.9"
+                                    SpinDuration="1.2"
+                                    Text="&#xE72C;">
+                <busyDecorator:SpinIcon.Effect>
+                    <DropShadowEffect BlurRadius="8"
+                                      ShadowDepth="1"
+                                      Opacity="0.45"
+                                      Color="Black" />
+                </busyDecorator:SpinIcon.Effect>
+            </busyDecorator:SpinIcon>
         </ResourceDictionary>
     </Window.Resources>
     <WindowChrome.WindowChrome>
@@ -94,11 +114,6 @@
                 <!-- v5.3.0: the scrim is the bar's own floor. Plugins that switch the glass off
                      (the image viewer) used to leave the icons floating on the picture itself. -->
                 <Border Background="{DynamicResource CaptionScrimBrush}" />
-                <glassLayer:GlassLayer BlurredElement="{Binding ElementName=containerPanel}"
-                                       ColorOverlayVisibility="{Binding ContextObject.TitlebarColourVisibility, ElementName=mainWindow, Converter={StaticResource BooleanToVisibilityConverter}}"
-                                       GlassVisibility="{Binding ContextObject.TitlebarBlurVisibility, ElementName=mainWindow, Converter={StaticResource BooleanToVisibilityConverter}}"
-                                       NoiseVisibility="{Binding ContextObject.TitlebarBlurVisibility, ElementName=mainWindow, Converter={StaticResource BooleanToVisibilityConverter}}"
-                                       OverlayColor="{DynamicResource CaptionBackground}" />
                 <DockPanel>
                     <Button x:Name="buttonCloseWindow"
                             Content="&#xE894;"
@@ -232,27 +247,6 @@
         <Grid x:Name="busyIndicatorLayer"
               Visibility="Collapsed"
               ZIndex="200">
-            <!-- v1.2.14: in-process spinner. The previous BusyDecorator rendered
-                 through a separate-thread HostVisual; combined with the old
-                 "hide content while busy" binding this produced the gray
-                 loading area during preview switches. -->
-            <busyDecorator:SpinIcon x:Name="busySpinner"
-                                    HorizontalAlignment="Center"
-                                    VerticalAlignment="Center"
-                                    IsHitTestVisible="False"
-                                    FontFamily="{StaticResource SegoeFluent}"
-                                    FontSize="30"
-                                    Foreground="{DynamicResource TextFillColorPrimaryBrush}"
-                                    Opacity="0.9"
-                                    SpinDuration="1.2"
-                                    Text="&#xE72C;">
-                <busyDecorator:SpinIcon.Effect>
-                    <DropShadowEffect BlurRadius="8"
-                                      ShadowDepth="1"
-                                      Opacity="0.45"
-                                      Color="Black" />
-                </busyDecorator:SpinIcon.Effect>
-            </busyDecorator:SpinIcon>
         </Grid>
     </Grid>
 </Window>

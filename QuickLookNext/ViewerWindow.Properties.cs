@@ -228,6 +228,11 @@ public partial class ViewerWindow : INotifyPropertyChanged
                 UpdatePendingContentHost();
                 break;
 
+            case nameof(ContextObject.TitlebarBlurVisibility):
+            case nameof(ContextObject.TitlebarColourVisibility):
+                UpdateCaptionGlass();
+                break;
+
             case nameof(ContextObject.Theme):
                 SwitchTheme(ContextObject.Theme);
                 break;
@@ -255,10 +260,48 @@ public partial class ViewerWindow : INotifyPropertyChanged
         }
     }
 
+    private Controls.BusyDecorator.SpinIcon _busySpinner;
+    private Controls.GlassLayer.GlassLayer _captionGlass;
+
+    private void UpdateCaptionGlass()
+    {
+        if (!CheckAccess())
+        {
+            Dispatcher.BeginInvoke(new Action(UpdateCaptionGlass));
+            return;
+        }
+
+        if (IsClosedWindow || windowCaptionContainer == null)
+            return;
+
+        var blur = ContextObject.TitlebarBlurVisibility;
+        var overlay = ContextObject.TitlebarColourVisibility;
+        if (!blur && !overlay)
+        {
+            if (_captionGlass != null)
+                _captionGlass.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        if (_captionGlass == null)
+        {
+            // Keep the scrim underneath the glass and caption buttons above it.
+            _captionGlass = new Controls.GlassLayer.GlassLayer { BlurredElement = containerPanel };
+            _captionGlass.SetResourceReference(Controls.GlassLayer.GlassLayer.OverlayColorProperty, "CaptionBackground");
+            windowCaptionContainer.Children.Insert(1, _captionGlass);
+        }
+
+        _captionGlass.GlassVisibility = _captionGlass.NoiseVisibility =
+            blur ? Visibility.Visible : Visibility.Collapsed;
+        _captionGlass.ColorOverlayVisibility = overlay ? Visibility.Visible : Visibility.Collapsed;
+        _captionGlass.Visibility = Visibility.Visible;
+    }
+
     private void ArmBusyIndicatorDelay()
     {
         _busyIndicatorDelayTimer.Stop();
-        busySpinner.Spin = false;
+        if (_busySpinner != null)
+            _busySpinner.Spin = false;
         busyIndicatorLayer.Visibility = Visibility.Collapsed;
 
         if (IsClosedWindow ||
@@ -279,8 +322,13 @@ public partial class ViewerWindow : INotifyPropertyChanged
                 BusyIndicatorPolicy.DelayMilliseconds))
             return;
 
+        if (_busySpinner == null)
+        {
+            _busySpinner = (Controls.BusyDecorator.SpinIcon)Resources["BusySpinner"];
+            busyIndicatorLayer.Children.Add(_busySpinner);
+        }
         busyIndicatorLayer.Visibility = Visibility.Visible;
-        busySpinner.Spin = true;
+        _busySpinner.Spin = true;
     }
 
     private void RevealWarmWindow()
@@ -300,7 +348,8 @@ public partial class ViewerWindow : INotifyPropertyChanged
     private void HideBusyIndicator()
     {
         StopBusyIndicatorDelay();
-        busySpinner.Spin = false;
+        if (_busySpinner != null)
+            _busySpinner.Spin = false;
         busyIndicatorLayer.Visibility = Visibility.Collapsed;
     }
 

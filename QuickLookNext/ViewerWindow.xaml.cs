@@ -338,6 +338,7 @@ public partial class ViewerWindow : Window
     {
         var previousContent = ContextObject?.ViewerContent;
         ContextObject = _contextLease.Replace(Themes.None);
+        UpdateCaptionGlass();
         UpdatePendingContentHost();
 
         // Keep the visual attached while the window switches to the new context. The

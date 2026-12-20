@@ -282,14 +282,16 @@ public partial class ViewerWindow
             }
         }
 
-        // Assign monitor color profile
-        ContextObject.ColorProfileName = DisplayDeviceHelper.GetMonitorColorProfileFromWindow(this);
+        var layout = matchedPlugin as IPreShowLayout;
+        if (layout == null || layout.NeedsMonitorColorProfile)
+            ContextObject.ColorProfileName = DisplayDeviceHelper.GetMonitorColorProfileFromWindow(this);
         App.RecordPreviewPhase("color-profile", path);
 
         // Load the preview surface off-screen first. It is moved on-screen as soon as a plugin has
         // measured the content, so the placeholder 800x600 window is never exposed and the final
         // content does not have to wait for its first rendered frame.
-        if (!IsVisible)
+        var measureBeforeShow = !IsVisible && layout != null;
+        if (!IsVisible && !measureBeforeShow)
             WarmUp();
 
         if (_warmShown)
@@ -297,7 +299,7 @@ public partial class ViewerWindow
             _warmWindowAwaitingReveal = true;
         }
 
-        App.RecordPreviewPhase("positioned", path);
+        App.RecordPreviewPhase(measureBeforeShow ? "measure-before-show" : "positioned", path);
 
         // v3.0.1: raise the preview above other windows on every open or
         // switch. The 1.2.36 off-screen warm-up makes IsVisible true before
@@ -323,6 +325,21 @@ public partial class ViewerWindow
         }
 
         App.RecordPreviewPhase("prepared", path);
+
+        // Cold images already know their dimensions. Size the hidden HWND once
+        // before Show attaches the visual tree, avoiding an off-screen layout.
+        var directShow = measureBeforeShow && PreviewWindowSizing.CanShowMeasured(ContextObject);
+        if (directShow)
+        {
+            PositionWindow(ComputeWindowSize(clampToDesktop: true));
+            Show();
+            App.RecordPreviewPhase("direct-show", path);
+        }
+        else if (measureBeforeShow)
+        {
+            WarmUp();
+            _warmWindowAwaitingReveal = _warmShown;
+        }
 
         // Most plugins know their exact preview size after Prepare. Reveal at that size before View
         // starts doing slower decode/parse work. PDF deliberately keeps the host default until its
@@ -361,11 +378,11 @@ public partial class ViewerWindow
         var deferResize = ContextObject.DeferResizeUntilReady && _staleViewerContent != null;
         // Start the first image decode before WPF renders an empty host.
         // Switches retain Input priority so newer selections can supersede them.
-        var startBeforeRender = revealAfterPrepare && ContextObject.DeferResizeUntilReady &&
+        var startBeforeRender = (directShow || revealAfterPrepare) && ContextObject.DeferResizeUntilReady &&
                                 !ContextObject.ShowBusyIndicator && _staleViewerContent == null;
         if (!deferResize)
         {
-            if (!revealAfterPrepare || _customWindowSize != Size.Empty)
+            if (!directShow && (!revealAfterPrepare || _customWindowSize != Size.Empty))
                 PositionWindow(ComputeWindowSize(clampToDesktop: true));
             ContextObject.DeferResizeUntilReady = false;
         }
