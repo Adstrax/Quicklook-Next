@@ -333,6 +333,7 @@ public class ViewWindowManager : IDisposable
 
         // v6.1.1: a real preview is the work that matters; the background warm-up
         // must not queue a panel build in front of it (see PreviewWarmUp).
+        Helpers.PreviewIdle.Shared.PreviewRequested();
         Helpers.PreviewWarmUp.NotePreviewRequested();
         App.RecordPreviewPhase("request", path);
 

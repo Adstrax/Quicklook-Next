@@ -27,19 +27,19 @@ namespace QuickLook.Plugin.ImageViewer.AnimatedImage;
 /// re-decode the whole file every time, which is exactly where the spinner is
 /// most noticeable. Caching the downscaled thumbnail and the first rendered
 /// frame makes repeated previews nearly instant. Memory is bounded by both the
-/// entry count and the total number of pixels.
+/// entry count and estimated decoded bytes.
 /// </summary>
 internal static class DecodedImageCache
 {
     private const int MaxEntries = 24;
     // v3.29.0: halve the worst-case decoded-image retention (~192 MB -> ~96 MB).
-    private const long MaxTotalPixels = QuickLook.Common.Plugin.PreviewCaches.ImageBytes / 4;
+    private const long MaxBytes = QuickLook.Common.Plugin.PreviewCaches.ImageBytes;
     private const long MaxSinglePixels = 16L * 1024 * 1024;
 
     private static readonly object Sync = new();
     private static readonly Dictionary<string, LinkedListNode<Entry>> Map = [];
     private static readonly LinkedList<Entry> Lru = [];
-    private static long _pixels;
+    private static long _bytes;
 
     static DecodedImageCache() => QuickLook.Common.Plugin.PreviewCaches.IdleTrim += Clear;
 
@@ -49,7 +49,7 @@ internal static class DecodedImageCache
         {
             Map.Clear();
             Lru.Clear();
-            _pixels = 0;
+            _bytes = 0;
         }
     }
 
@@ -57,7 +57,7 @@ internal static class DecodedImageCache
     {
         public required string Key { get; init; }
         public required BitmapSource Source { get; init; }
-        public required long Pixels { get; init; }
+        public required long Bytes { get; init; }
     }
 
     public static bool TryGet(string key, out BitmapSource source)
@@ -86,6 +86,13 @@ internal static class DecodedImageCache
         if (pixels > MaxSinglePixels)
             return;
 
+        // WIC can return high-depth formats. Charge at least BGRA32, allowing
+        // for the display conversion even for indexed and grayscale images.
+        long bytes = pixels * Math.Max(4, (source.Format.BitsPerPixel + 7) / 8);
+        long budget = QuickLook.Common.Plugin.PreviewCaches.RetentionLimit(MaxBytes);
+        if (bytes > budget)
+            return;
+
         // The source must be shareable across threads (it is created on a
         // background decode thread and consumed on the UI thread).
         if (!source.IsFrozen)
@@ -100,7 +107,7 @@ internal static class DecodedImageCache
             if (Map.TryGetValue(key, out var existing))
             {
                 Lru.Remove(existing);
-                _pixels -= existing.Value.Pixels;
+                _bytes -= existing.Value.Bytes;
                 Map.Remove(key);
             }
 
@@ -108,24 +115,24 @@ internal static class DecodedImageCache
             {
                 Key = key,
                 Source = source,
-                Pixels = pixels,
+                Bytes = bytes,
             });
             Map[key] = node;
             Lru.AddFirst(node);
-            _pixels += pixels;
-            EvictLocked();
+            _bytes += bytes;
+            EvictLocked(budget);
         }
     }
 
-    private static void EvictLocked()
+    private static void EvictLocked(long budget)
     {
-        while (Lru.Count > MaxEntries || _pixels > MaxTotalPixels)
+        while (Lru.Count > MaxEntries || _bytes > budget)
         {
             var last = Lru.Last;
             if (last == null)
                 break;
 
-            _pixels -= last.Value.Pixels;
+            _bytes -= last.Value.Bytes;
             Map.Remove(last.Value.Key);
             Lru.RemoveLast();
         }

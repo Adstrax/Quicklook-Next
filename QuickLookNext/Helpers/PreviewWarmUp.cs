@@ -15,6 +15,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
+using QuickLook.Common.ExtensionMethods;
 using QuickLook.Common.Helpers;
 using QuickLook.Common.Plugin;
 using System;
@@ -256,6 +257,8 @@ internal static class PreviewWarmUp
                 foreach (var family in families)
                 {
                     await WaitForPreviewQuietAsync();
+                    if (PreviewCaches.IsUnderPressure)
+                        break;
                     if (!NeedsSample(family))
                         continue;
 
@@ -273,7 +276,7 @@ internal static class PreviewWarmUp
 
                 WriteDiagnostics();
                 if (_warmedCount > 0 && Application.Current?.Dispatcher is { } dispatcher &&
-                    LowMemoryMode.WillReleaseMemory)
+                    (LowMemoryMode.WillReleaseMemory || PreviewCaches.IsUnderPressure))
                     _ = PreviewIdle.Shared.AfterWarmUpAsync(dispatcher);
             }),
             DispatcherPriority.ApplicationIdle);
@@ -377,7 +380,7 @@ internal static class PreviewWarmUp
             return;
 
         await WaitForPreviewQuietAsync();
-        if (!NeedsSample(pluginName))
+        if (!NeedsSample(pluginName) || PreviewCaches.IsUnderPressure)
             return;
 
         var host = ViewWindowManager.GetInstance().CurrentViewerWindow;
@@ -393,19 +396,13 @@ internal static class PreviewWarmUp
         if (plugin == null)
             return;
 
-        // v5.8.0: the session start means a preview is on screen while the families are
-        // prepared - and a plugin keeps its panel in its own fields (View assigns them,
-        // Cleanup disposes them), so preparing the family that is on screen right now would
-        // take that panel out from under the user. It is the one family that has already
-        // paid for itself anyway.
-        // The comparison is by name, not by instance: the same plugin can be loaded more than
-        // once (the built-in folder is discovered on its own, and a copy of it can be loaded
-        // from the data folder as well), and the instance the warm-up resolved is not
-        // necessarily the one the window is showing.
-        if (IsOnScreen(host, pluginName))
+        if (IsOnScreen(host, pluginName) || PreviewCaches.IsUnderPressure)
             return;
 
+        // The manager keeps the discovery instance for the process lifetime.
+        // Match the real preview lifecycle without recording a usage event.
         manager.EnsurePluginReady(plugin);
+        plugin = plugin.GetType().CreateInstance<IViewer>();
 
         // A throwaway context: the panel is built and thrown away, so nothing is
         // ever attached to (or shown in) the real preview window.
@@ -444,20 +441,9 @@ internal static class PreviewWarmUp
             context.ViewerContent = null;
             context.PendingViewerContent = null;
 
-            // ... and if the user previewed this very family while the sample was loading,
-            // the plugin's fields are the user's panel now, so Cleanup must be left to the
-            // window that owns it.
-            if (!IsOnScreen(host, pluginName))
-            {
-                try
-                {
-                    plugin.Cleanup();
-                }
-                catch
-                {
-                    // Best effort.
-                }
-            }
+            // A live preview of this family owns a different instance.
+            try { plugin.Cleanup(); }
+            catch (Exception ex) { System.Diagnostics.Debug.WriteLine(ex); }
         }
     }
 

@@ -206,7 +206,10 @@ internal sealed class PdfPageBitmapCache
             return false;
 
         var bytes = EstimateBytes(image);
-        if (bytes <= 0 || bytes > _maxSingleBytes)
+        var budget = ReferenceEquals(this, Shared)
+            ? QuickLook.Common.Plugin.PreviewCaches.RetentionLimit(_maxBytes)
+            : _maxBytes;
+        if (bytes <= 0 || bytes > _maxSingleBytes || bytes > budget)
             return false;
 
         lock (_sync)
@@ -247,7 +250,7 @@ internal sealed class PdfPageBitmapCache
             });
             _bytes += bytes;
 
-            Trim();
+            Trim(budget);
             return true;
         }
     }
@@ -285,9 +288,9 @@ internal sealed class PdfPageBitmapCache
         return pixelWidth * pixelHeight * 4L <= _maxSingleBytes;
     }
 
-    private void Trim()
+    private void Trim(long budget)
     {
-        while (_entries.Count > _maxEntries || _bytes > _maxBytes)
+        while (_entries.Count > _maxEntries || _bytes > budget)
         {
             var oldest = -1;
             for (var i = 0; i < _entries.Count; i++)

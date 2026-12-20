@@ -32,6 +32,22 @@ internal sealed class StaticImageIntegrityTests
             "a PNG with a complete IEND chunk is valid");
     }
 
+    public void CancelledPngScanRestoresPosition()
+    {
+        using var stream = CreatePng(Chunk("IHDR", new byte[13]), Chunk("IEND", []));
+        stream.Position = 3;
+        try
+        {
+            StaticImageIntegrity.Inspect(stream, ".png", new System.Threading.CancellationToken(true));
+        }
+        catch (OperationCanceledException)
+        {
+            Assert.True(stream.Position == 3, "original position restored");
+            return;
+        }
+        throw new Exception("PNG scan ignored cancellation");
+    }
+
     public void PngWithoutEndChunkIsRejected()
     {
         using var stream = CreatePng(

@@ -6,6 +6,14 @@ namespace QuickLook.Tests;
 
 internal class PreviewIdleTests
 {
+    public void PressureUsesTheRuntimeLimitAndAllowsMissingSamples()
+    {
+        Assert.False(PreviewCaches.UnderPressure(100, 0), "no sample");
+        Assert.False(PreviewCaches.UnderPressure(899, 1000), "below margin");
+        Assert.True(PreviewCaches.UnderPressure(900, 1000), "at margin");
+        Assert.True(PreviewCaches.UnderPressure(long.MaxValue, long.MaxValue), "no overflow");
+    }
+
     public void IdleCompactionIncludesRetainedSegments()
     {
         const long limit = 64L * 1024 * 1024;
@@ -75,6 +83,17 @@ internal class PreviewIdleTests
         var close = idle.Close().Value;
         Assert.False(idle.BeginWarmUpRelease().HasValue, "keep the existing close deadline");
         Assert.False(close.IsCancellationRequested, "close still trims");
+    }
+
+    public void MatchingCancelsTrimWithoutOpeningAnExtraLease()
+    {
+        var idle = new PreviewIdle();
+        idle.Open();
+        var close = idle.Close().Value;
+        idle.PreviewRequested();
+        Assert.True(close.IsCancellationRequested, "matching gets priority");
+        idle.Open();
+        Assert.True(idle.Close().HasValue, "one real window acquired");
     }
 
     public void WarmUpWaitsForQuietEvenDuringLongBursts()

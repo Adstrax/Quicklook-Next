@@ -37,6 +37,7 @@ public class AnimatedImage : Image, IDisposable
 
     private AnimationProvider _animation;
     private bool _disposing;
+    private bool _quiesced;
     private bool _loadFailureReported;
     private int _loadVersion;
     private CancellationTokenSource _loadCancellation;
@@ -121,7 +122,7 @@ public class AnimatedImage : Image, IDisposable
 
     private static async void AnimationUriChanged(DependencyObject obj, DependencyPropertyChangedEventArgs ev)
     {
-        if (obj is not AnimatedImage instance)
+        if (obj is not AnimatedImage instance || instance._disposing || instance._quiesced)
             return;
 
         try
@@ -130,9 +131,9 @@ public class AnimatedImage : Image, IDisposable
             var path = instance.AnimationUri?.LocalPath;
             instance.CancelPendingLoad();
             var version = ++instance._loadVersion;
-            if (System.IO.Path.GetExtension(path)?.ToLowerInvariant() is ".jpg" or ".jpeg" or ".jfif")
+            if (Path.GetExtension(path)?.ToLowerInvariant() is ".jpg" or ".jpeg" or ".jfif" or ".png" or ".apng")
             {
-                // Large trailers can require several reads. Do not stall the UI
+                // Large trailers and PNG chunk tables can require several reads. Do not stall the UI
                 // or report a stale failure after the selection has changed.
                 var cancellation = new CancellationTokenSource();
                 instance._loadCancellation = cancellation;
@@ -181,9 +182,12 @@ public class AnimatedImage : Image, IDisposable
     /// </summary>
     public void Quiesce()
     {
-        if (_disposing)
+        if (_disposing || _quiesced)
             return;
 
+        // Removing the animation clock can synchronously reset the frame
+        // index. Ignore that callback and keep the last visible frame.
+        _quiesced = true;
         _loadVersion++;
         CancelPendingLoad();
         BeginAnimation(AnimationFrameIndexProperty, null);
@@ -193,7 +197,7 @@ public class AnimatedImage : Image, IDisposable
     private static void ShowThumbnailAndStartAnimation(AnimatedImage instance, Size? renderSize = null,
         bool keepView = false)
     {
-        if (instance._animation == null)
+        if (instance._animation == null || instance._quiesced || instance._disposing)
             return;
 
         instance.CancelPendingLoad();
@@ -205,9 +209,13 @@ public class AnimatedImage : Image, IDisposable
         // pixels, so only the initial size is converted here.
         var requestedSize = renderSize ?? InitialDecodeSize(instance);
         var task = instance._animation.GetThumbnail(requestedSize, cancellation.Token);
-        if (task == null) return;
+        if (task == null)
+        {
+            instance.CompleteLoad(cancellation);
+            return;
+        }
 
-        task.ContinueWith(completed => instance.Dispatcher.InvokeAsync(() =>
+        instance.StartDecode(task, cancellation, completed =>
         {
             instance.CompleteLoad(cancellation);
 
@@ -252,8 +260,7 @@ public class AnimatedImage : Image, IDisposable
             // A detail reload keeps the running frame animation rather than restarting it.
             if (!keepView && instance._animation?.Animator is { } animator)
                 instance.BeginAnimation(AnimationFrameIndexProperty, animator);
-        }));
-        task.Start();
+        });
     }
 
     private static Size InitialDecodeSize(AnimatedImage instance)
@@ -271,13 +278,8 @@ public class AnimatedImage : Image, IDisposable
 
     private static void AnimationFrameIndexChanged(DependencyObject obj, DependencyPropertyChangedEventArgs ev)
     {
-        if (obj is not AnimatedImage instance)
-            return;
-
-        if (instance._disposing)
-            return;
-
-        if (instance._animation == null)
+        if (obj is not AnimatedImage instance || instance._disposing || instance._quiesced ||
+            instance._animation == null)
             return;
 
         instance.CancelPendingLoad();
@@ -286,7 +288,7 @@ public class AnimatedImage : Image, IDisposable
         var version = ++instance._loadVersion;
         var task = instance._animation.GetRenderedFrame((int)ev.NewValue, cancellation.Token);
 
-        task.ContinueWith(completed => instance.Dispatcher.InvokeAsync(() =>
+        instance.StartDecode(task, cancellation, completed =>
         {
             instance.CompleteLoad(cancellation);
 
@@ -313,8 +315,27 @@ public class AnimatedImage : Image, IDisposable
                 instance.DoZoomToFit?.Invoke(instance, EventArgs.Empty);
                 instance.ImageLoaded?.Invoke(instance, EventArgs.Empty);
             }
-        }));
-        task.Start();
+        });
+    }
+
+    private void StartDecode(Task<System.Windows.Media.Imaging.BitmapSource> task,
+        CancellationTokenSource cancellation, Action<Task<System.Windows.Media.Imaging.BitmapSource>> publish)
+    {
+        // Queue the result directly from the decoder. A superseded bitmap must
+        // not be retained by a queued dispatcher closure until the UI catches up.
+        _ = task.ContinueWith(completed =>
+        {
+            if (completed.IsFaulted)
+                _ = completed.Exception;
+            if (cancellation.IsCancellationRequested)
+            {
+                // Serialize disposal with Cancel on the owning dispatcher.
+                Dispatcher.InvokeAsync(cancellation.Dispose, System.Windows.Threading.DispatcherPriority.Background);
+                return;
+            }
+            Dispatcher.InvokeAsync(() => publish(completed));
+        }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        task.Start(TaskScheduler.Default);
     }
 
     private void CancelPendingLoad()

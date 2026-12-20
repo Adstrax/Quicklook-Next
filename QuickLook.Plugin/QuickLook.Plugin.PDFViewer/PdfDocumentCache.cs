@@ -54,7 +54,7 @@ internal static class PdfDocumentCache
             !TryNormalize(path, out var fullPath) ||
             !TryCapture(fullPath, out var length, out var ticks) ||
             document.SourceVersion != (fullPath, length, ticks) ||
-            length > MaxReusableFileBytes)
+            length > QuickLook.Common.Plugin.PreviewCaches.RetentionLimit(MaxReusableFileBytes))
         {
             document.Dispose();
             return;

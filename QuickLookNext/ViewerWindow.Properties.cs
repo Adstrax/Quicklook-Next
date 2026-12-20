@@ -343,6 +343,8 @@ public partial class ViewerWindow : INotifyPropertyChanged
                 : ComputeWindowSize(clampToDesktop: true));
         _warmShown = false;
         Opacity = 1d;
+        if (SettingHelper.Get("HideTopBarByDefault", true, "QuickLookNext"))
+            StartTopBarPolling();
     }
 
     private void HideBusyIndicator()

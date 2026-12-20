@@ -364,6 +364,8 @@ public sealed partial class Plugin : IViewer, IMoreMenu, IPreviewQuiesce, IPreSh
         }
     }
 
+    private static long _nextLargeCollection;
+
     public void Cleanup()
     {
         GC.SuppressFinalize(this);
@@ -379,13 +381,16 @@ public sealed partial class Plugin : IViewer, IMoreMenu, IPreviewQuiesce, IPreSh
         _ipWeb?.Dispose();
         _ipWeb = null;
 
-        // v5.0.5: a capped (very large) image leaves hundreds of MB of managed buffers behind,
-        // so collect them now instead of waiting for the next natural collection. Only in that
-        // case - forcing a collection on every preview close would cost latency for nothing.
+        // A burst of large files can otherwise request a gen-2 collection
+        // at every frame swap. Allow one request per burst, sooner under pressure.
         if (hadLargeDecode)
         {
             _decodeLimited = false;
-            GC.Collect(2, GCCollectionMode.Default, blocking: false, compacting: false);
+            var now = Environment.TickCount64;
+            var next = System.Threading.Volatile.Read(ref _nextLargeCollection);
+            if (now >= next && System.Threading.Interlocked.CompareExchange(ref _nextLargeCollection,
+                    now + (PreviewCaches.IsUnderPressure ? 500 : 3000), next) == next)
+                GC.Collect(2, GCCollectionMode.Default, blocking: false, compacting: false);
         }
     }
 

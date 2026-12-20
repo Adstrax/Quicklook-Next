@@ -349,6 +349,9 @@ public sealed class PluginManager
         if (string.IsNullOrEmpty(path))
             return null;
 
+        EnsureLoaded();
+        if (NeedsVideoProbe(path))
+            EnsureVideoProbe();
         var (matched, needsLazyExpansion) = MatchWithoutLazy(path);
 
         if (needsLazyExpansion)
@@ -403,6 +406,9 @@ public sealed class PluginManager
         await _loadGate.EnterAsync(cancellation);
         try
         {
+            cancellation.ThrowIfCancellationRequested();
+            if (NeedsVideoProbe(path))
+                await Task.Run(EnsureVideoProbe, cancellation);
             cancellation.ThrowIfCancellationRequested();
             var result = MatchWithoutLazy(path);
             matched = result.NeedsLazyExpansion
@@ -734,6 +740,20 @@ public sealed class PluginManager
     }
 
     private bool _hasUserPlugins;
+    private const string VideoAssembly = "QuickLook.Plugin.VideoViewer";
+    private volatile bool _videoPending;
+
+    private bool NeedsVideoProbe(string path) =>
+        _videoPending && !MediaPreviewRouting.IsNonMedia(Path.GetExtension(path));
+
+    private void EnsureVideoProbe()
+    {
+        // Insert at its original priority before scanning, including for ambiguous
+        // extensions such as MPEG transport streams that can also be source code.
+        LoadPluginByName(VideoAssembly);
+        _videoPending = false;
+    }
+
 
     private void LoadPluginsCore()
     {
@@ -758,7 +778,7 @@ public sealed class PluginManager
             var pendingLazy = new List<(long Seq, string Path)>();
             LoadPlugins(App.UserPluginPath, discovered, pendingLazy);
             _hasUserPlugins = discovered.Count != 0 || pendingLazy.Count != 0;
-            LoadPlugins(Path.Combine(App.AppPath, @"QuickLook.Plugin\"), discovered, pendingLazy);
+            LoadPlugins(Path.Combine(App.AppPath, @"QuickLook.Plugin\"), discovered, pendingLazy, builtIn: true);
             pendingLazy.Sort(static (a, b) => a.Seq.CompareTo(b.Seq));
             discovered.Sort(static (a, b) =>
             {
@@ -816,7 +836,7 @@ public sealed class PluginManager
     }
 
     private void LoadPlugins(string folder, List<(long Seq, IViewer Plugin)> loaded,
-        List<(long Seq, string Path)> pendingLazy)
+        List<(long Seq, string Path)> pendingLazy, bool builtIn = false)
     {
         if (!Directory.Exists(folder))
             return;
@@ -853,10 +873,14 @@ public sealed class PluginManager
 
             // v3.4.0: defer rarely-used built-in plugins to first use instead
             // of loading their assemblies into every resident process.
-            if (LazyBuiltinPluginNames.Contains(Path.GetFileNameWithoutExtension(lib)))
+            var name = Path.GetFileNameWithoutExtension(lib);
+            var deferVideo = builtIn && string.Equals(name, VideoAssembly, StringComparison.OrdinalIgnoreCase);
+            if (deferVideo || LazyBuiltinPluginNames.Contains(name))
             {
                 lock (sync)
                 {
+                    if (deferVideo)
+                        _videoPending = true;
                     pendingLazy.Add((i, lib));
                 }
                 return;

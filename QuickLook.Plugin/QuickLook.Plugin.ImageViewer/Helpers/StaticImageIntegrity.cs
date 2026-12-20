@@ -119,7 +119,7 @@ internal static class StaticImageIntegrity
 
             return extension?.ToLowerInvariant() switch
             {
-                ".png" or ".apng" => InspectPng(stream),
+                ".png" or ".apng" => InspectPng(stream, token),
                 ".jpg" or ".jpeg" or ".jfif" => InspectJpeg(stream, token),
                 ".bmp" => InspectBmp(stream),
                 ".tif" or ".tiff" => InspectTiff(stream),
@@ -162,7 +162,7 @@ internal static class StaticImageIntegrity
             ".avif" or ".heic" or ".heif";
     }
 
-    private static ImageContainerInspectionResult InspectPng(Stream stream)
+    private static ImageContainerInspectionResult InspectPng(Stream stream, CancellationToken token)
     {
         var signature = CheckSignature(stream, PngSignature);
         if (signature != ImageContainerInspectionResult.Valid)
@@ -172,18 +172,19 @@ internal static class StaticImageIntegrity
         Span<byte> chunkHeader = stackalloc byte[8];
         while (position + chunkHeader.Length <= stream.Length)
         {
+            token.ThrowIfCancellationRequested();
             if (!TryReadAt(stream, position, chunkHeader))
                 return ImageContainerInspectionResult.Truncated;
 
             var dataLength = BinaryPrimitives.ReadUInt32BigEndian(chunkHeader);
-            var chunkName = Encoding.ASCII.GetString(chunkHeader[4..]);
+            var isEnd = chunkHeader[4..].SequenceEqual("IEND"u8);
             var nextPosition = position + 12L + dataLength;
 
             if (nextPosition <= position)
                 return ImageContainerInspectionResult.Malformed;
             if (nextPosition > stream.Length)
                 return ImageContainerInspectionResult.Truncated;
-            if (chunkName == "IEND")
+            if (isEnd)
                 return ImageContainerInspectionResult.Valid;
 
             position = nextPosition;

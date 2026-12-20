@@ -65,38 +65,6 @@ public sealed class Plugin : IViewer, IPreviewQuiesce
     private static readonly HashSet<string> KnownMediaExtensions =
         [.. KnownVideoExtensions, .. KnownAudioExtensions];
 
-    // v1.3.0: CanHandle used to run a native MediaInfo sniff on every file
-    // whose extension is not a known media one - including txt/md/json/zip
-    // that another plugin is guaranteed to claim anyway. That open ran on the
-    // UI thread for every distinct previewed file. Skip the sniff for
-    // extensions that are definitely handled elsewhere; genuinely unusual
-    // media extensions (e.g. .ts, .rm, .asf) now go through a header check.
-    // Deliberately NOT included: ".ts" (TypeScript vs MPEG-TS), ".m3u".
-    private static readonly HashSet<string> NonMediaExtensions = new(StringComparer.OrdinalIgnoreCase)
-    {
-        // text / code / data (TextViewer, MarkdownViewer, CsvViewer)
-        ".txt", ".log", ".md", ".markdown", ".mdown", ".json", ".xml", ".csv", ".tsv", ".psv",
-        ".ini", ".cfg", ".config", ".yaml", ".yml", ".toml", ".ipynb", ".adoc", ".rst",
-        // office (OfficeViewer)
-        ".doc", ".docx", ".docm", ".dotx", ".xls", ".xlsx", ".xlsm", ".ppt", ".pptx", ".pptm",
-        ".odt", ".ods", ".odp", ".rtf", ".vsd", ".vsdx",
-        // archives (ArchiveViewer)
-        ".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz", ".cbz", ".cbr", ".jar", ".apk", ".msi",
-        // images (ImageViewer)
-        ".png", ".jpg", ".jpeg", ".jfif", ".gif", ".bmp", ".webp", ".tif", ".tiff", ".svg", ".ico",
-        ".psd", ".raw", ".heic", ".jxl", ".jxr", ".dcm", ".dicom", ".cur", ".ani", ".icns", ".clip",
-        // fonts (FontViewer)
-        ".ttf", ".otf", ".woff", ".woff2", ".ttc",
-        // pdf / html / app packages / executables
-        ".pdf", ".html", ".htm", ".url", ".appx", ".appxbundle", ".msix", ".msixbundle",
-        ".deb", ".rpm", ".ipa", ".dmg", ".appimage", ".hap", ".wgt", ".exe", ".dll", ".qlplugin",
-        // Playlists are text. MediaInfo can read their targets, but WPFMediaKit
-        // cannot render the playlist itself, so claiming one only produced a
-        // "Could not render any streams" error card. Let TextViewer show the
-        // list instead of opening a media graph that is guaranteed to fail.
-        ".m3u", ".m3u8", ".pls", ".xspf", ".asx", ".wax", ".wvx", ".cue",
-    };
-
     private ViewerPanel _vp;
 
     public int Priority => -3;
@@ -144,7 +112,7 @@ public sealed class Plugin : IViewer, IPreviewQuiesce
 
         // Extension is definitely handled by another plugin - do not spend
         // even a header read on a file we cannot claim.
-        if (NonMediaExtensions.Contains(extension))
+        if (MediaPreviewRouting.IsNonMedia(extension))
             return false;
 
         var stamp = GetFileStamp(path);

@@ -25,9 +25,13 @@ internal sealed class PreviewIdle
         return (_resume ??= new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
     }
 
+    // Matching can take longer than the remaining idle deadline. Cancel it
+    // before the first assembly load, without counting a window twice.
+    internal void PreviewRequested() => _idle.Invalidate();
+
     internal void Open()
     {
-        _idle.Invalidate();
+        PreviewRequested();
         _hadPreview = true;
         _active++;
         _resume?.TrySetResult();
@@ -60,10 +64,12 @@ internal sealed class PreviewIdle
     {
         try
         {
-            await Task.Delay(TimeSpan.FromSeconds(20), token).ConfigureAwait(false);
+            await Task.Delay(TimeSpan.FromSeconds(PreviewCaches.IsUnderPressure ? 5 : 15), token)
+                .ConfigureAwait(false);
             await dispatcher.InvokeAsync(() =>
             {
-                if (token.IsCancellationRequested || !LowMemoryMode.WillReleaseMemory)
+                if (token.IsCancellationRequested ||
+                    (!LowMemoryMode.WillReleaseMemory && !PreviewCaches.IsUnderPressure))
                     return;
 
                 PreviewCaches.ReleaseIdle();

@@ -134,7 +134,7 @@ public static class WebView2ControlPool
 
         var arguments = GetBrowserArguments(control);
 
-        if (!IsWarm(control) || !TryPark(control))
+        if (QuickLook.Common.Plugin.PreviewCaches.IsUnderPressure || !IsWarm(control) || !TryPark(control))
         {
             DisposeSafely(control);
             return;

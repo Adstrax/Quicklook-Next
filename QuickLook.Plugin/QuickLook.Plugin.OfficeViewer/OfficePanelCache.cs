@@ -290,7 +290,8 @@ internal static class OfficePanelCache
         OfficePanelContent content,
         CancellationToken cancellation)
     {
-        if (!RetainAcrossPreviews || cancellation.IsCancellationRequested)
+        if (!RetainAcrossPreviews || cancellation.IsCancellationRequested ||
+            QuickLook.Common.Plugin.PreviewCaches.IsUnderPressure)
             return;
 
         // A failed parse is useful only to the panel that requested it. Caching

@@ -11,6 +11,22 @@ public static class PreviewCaches
     public const long PdfBytes = 64 * MiB;
     public const long OfficeBytes = 96 * MiB;
 
+    // The GC samples system load at collection time. Treat an unavailable
+    // reading as normal, and preserve a margin below the runtime's limit.
+    internal static bool UnderPressure(long load, long threshold) =>
+        threshold > 0 && load >= threshold - threshold / 10;
+
+    public static bool IsUnderPressure
+    {
+        get
+        {
+            var info = GC.GetGCMemoryInfo();
+            return UnderPressure(info.MemoryLoadBytes, info.HighMemoryLoadThresholdBytes);
+        }
+    }
+
+    public static long RetentionLimit(long bytes) => IsUnderPressure ? bytes / 2 : bytes;
+
     // Only process-lifetime caches subscribe. Never capture a panel or window here.
     public static event Action IdleTrim;
 

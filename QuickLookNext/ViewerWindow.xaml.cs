@@ -60,6 +60,8 @@ public partial class ViewerWindow : Window
     private int _lastCursorX;
     private int _lastCursorY;
     private bool _hasLastCursor;
+    // ToBitmapSource freezes its result. Reuse it across window rebuilds.
+    private static ImageSource _sharedIcon;
     private bool _warmShown;
     // The warm window is already loaded off-screen. Keep it there until the first preview has
     // either measured its content or crossed the progress threshold, instead of briefly showing
@@ -140,7 +142,7 @@ public partial class ViewerWindow : Window
 
         _autoReload = SettingHelper.Get("AutoReload", false);
 
-        Icon = (App.IsWin10 ? Properties.Resources.app_white_png : Properties.Resources.app_png).ToBitmapSource();
+        Icon = _sharedIcon ??= (App.IsWin10 ? Properties.Resources.app_white_png : Properties.Resources.app_png).ToBitmapSource();
         App.RecordStartupPhase("viewer-ctor-icon");
 
         FontFamily = new FontFamily(TranslationHelper.Get("UI_FontFamily", failsafe: "Segoe UI"));
@@ -947,7 +949,7 @@ public partial class ViewerWindow : Window
     /// </summary>
     private void StartTopBarPolling()
     {
-        if (_topBarPollTimer != null)
+        if (_warmShown || _topBarPollTimer != null)
             return;
 
         _topBarPollTimer = new DispatcherTimer

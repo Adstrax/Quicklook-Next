@@ -23,6 +23,14 @@ namespace QuickLook.Tests;
 
 internal class PluginRoutingRegressionTests
 {
+    public void VideoDeferralKeepsAmbiguousAndUnknownProbes()
+    {
+        foreach (var extension in new[] { ".PNG", ".jpg", ".pdf", ".docx", ".txt", ".m3u8" })
+            Assert.True(QuickLook.Common.Plugin.MediaPreviewRouting.IsNonMedia(extension), extension);
+        foreach (var extension in new[] { ".mp4", ".wav", ".ts", ".asf", ".unrecognized", "" })
+            Assert.False(QuickLook.Common.Plugin.MediaPreviewRouting.IsNonMedia(extension), extension);
+    }
+
     public void EveryExtensionHintIsWellFormed()
     {
         var routing = PluginManager.GetExtensionRoutingSnapshot();
