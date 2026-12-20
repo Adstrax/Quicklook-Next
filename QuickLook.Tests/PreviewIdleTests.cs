@@ -6,6 +6,24 @@ namespace QuickLook.Tests;
 
 internal class PreviewIdleTests
 {
+    public void WarmUpPausesOnlyAfterTheLastRealPreviewCloses()
+    {
+        var idle = new PreviewIdle();
+        Assert.True(idle.WaitForWarmUpAsync(true).IsCompleted, "fresh startup");
+        idle.Open();
+        idle.Open();
+        idle.Close();
+        Assert.True(idle.WaitForWarmUpAsync(true).IsCompleted, "pinned window");
+        idle.Close();
+        var pending = idle.WaitForWarmUpAsync(true);
+        Assert.False(pending.IsCompleted, "no new sample while idle");
+        Assert.True(idle.WaitForWarmUpAsync(false).IsCompleted, "keep-warm mode");
+        idle.Open();
+        Assert.True(pending.IsCompleted, "resume after reopening");
+        idle.Close();
+        Assert.False(idle.WaitForWarmUpAsync(true).IsCompleted, "next idle window pauses again");
+    }
+
     public void OnlyLastWindowSchedulesTrimAndReopeningCancelsIt()
     {
         var idle = new PreviewIdle();

@@ -119,15 +119,19 @@ internal static class QuickLookNext
             CurrentFile = currentFile,
         };
 
-        ShellQueue.Add(request);
-        request.Done.Wait();
+        if (!request.Submit(1500))
+        {
+            selectedPath = string.Empty;
+            report = "shell navigation unavailable";
+            return false;
+        }
 
         report = request.Report ?? string.Empty;
         selectedPath = request.SelectedPath ?? string.Empty;
         return request.Moved;
     }
 
-    private static bool TryMoveSelectionCore(int delta, string currentFile, out string report,
+    private static bool TryMoveSelectionCore(MoveSelectionRequest request, int delta, string currentFile, out string report,
         out string selectedPath)
     {
         report = string.Empty;
@@ -146,7 +150,7 @@ internal static class QuickLookNext
             foreach (var browser in browsers)
             {
                 // Fast path: the window whose focused item is the file being previewed.
-                if (TryMoveInView(browser, delta, name, mustMatchFocus: true, out selectedPath))
+                if (TryMoveInView(request, browser, delta, name, mustMatchFocus: true, out selectedPath))
                 {
                     report = MoveReport(delta);
                     return true;
@@ -155,7 +159,7 @@ internal static class QuickLookNext
 
             foreach (var browser in browsers)
             {
-                if (TryMoveInView(browser, delta, name, mustMatchFocus: false, out selectedPath))
+                if (TryMoveInView(request, browser, delta, name, mustMatchFocus: false, out selectedPath))
                 {
                     report = $"{MoveReport(delta)} (by name)";
                     return true;
@@ -178,6 +182,10 @@ internal static class QuickLookNext
         }
     }
 
+    internal static bool SameSelectionPath(string expected, string candidate) =>
+        !string.IsNullOrEmpty(expected) &&
+        string.Equals(expected, candidate, StringComparison.OrdinalIgnoreCase);
+
     private static string MoveReport(int delta) => delta switch
     {
         0 => "selected the file",
@@ -196,7 +204,7 @@ internal static class QuickLookNext
     /// views whose focused item is <paramref name="name"/>, which is what makes the first pass pick
     /// the right window instead of a random one showing a file with the same name.
     /// </summary>
-    private static bool TryMoveInView(IShellBrowser browser, int delta, string name, bool mustMatchFocus,
+    private static bool TryMoveInView(MoveSelectionRequest request, IShellBrowser browser, int delta, string name, bool mustMatchFocus,
         out string selectedPath)
     {
         selectedPath = string.Empty;
@@ -204,7 +212,7 @@ internal static class QuickLookNext
 
         try
         {
-            if (browser.QueryActiveShellView(out view) != S_OK || view == null)
+            if (request.Expired || browser.QueryActiveShellView(out view) != S_OK || view == null)
                 return false;
 
             if (view is not IFolderView folderView)
@@ -213,9 +221,12 @@ internal static class QuickLookNext
             if (folderView.ItemCount(SVGIO_ALLVIEW, out var count) != S_OK || count <= 0)
                 return false;
 
+            bool MatchesAnchor(IFolderView folder, int item) =>
+                SameSelectionPath(request.CurrentFile, ItemFileSystemPath(folder, item));
+
             var index = -1;
             if (folderView.GetFocusedItem(out var focused) == S_OK && focused >= 0 && focused < count &&
-                NameMatches(ItemName(folderView, focused), name))
+                MatchesAnchor(folderView, focused))
             {
                 index = focused;
             }
@@ -225,27 +236,14 @@ internal static class QuickLookNext
             }
             else
             {
-                // An exact name first, then the display name (which Explorer returns without the
-                // extension) - a folder holding both "photo.jpg" and "photo.png" must not be guessed.
-                for (var i = 0; i < count; i++)
+                // Display names can hide extensions. Resolve candidates against
+                // the full path in one pass, including across multiple windows.
+                for (var i = 0; i < count && !request.Expired; i++)
                 {
-                    var itemName = ItemName(folderView, i);
-                    if (string.Equals(itemName, name, StringComparison.OrdinalIgnoreCase))
+                    if (NameMatches(ItemName(folderView, i), name) && MatchesAnchor(folderView, i))
                     {
                         index = i;
                         break;
-                    }
-                }
-
-                if (index < 0)
-                {
-                    for (var i = 0; i < count; i++)
-                    {
-                        if (NameMatches(ItemName(folderView, i), name))
-                        {
-                            index = i;
-                            break;
-                        }
                     }
                 }
             }
@@ -254,7 +252,7 @@ internal static class QuickLookNext
                 return false;
 
             var target = index + delta;
-            if (target < 0 || target >= count)
+            if (request.Expired || target < 0 || target >= count)
                 return false;
 
             if (folderView.SelectItem(target,
@@ -429,7 +427,12 @@ internal static class QuickLookNext
         if (hwnd == IntPtr.Zero)
             return FocusedWindowType.Invalid;
 
-        if (IsCursorActivated(hwnd))
+        // Read the foreground thread once. Attaching input queues can change
+        // keyboard state and couple our hook to an unresponsive Explorer.
+        var threadId = GetWindowThreadProcessId(hwnd, out _);
+        var info = new GUITHREADINFO { cbSize = Marshal.SizeOf<GUITHREADINFO>() };
+        if (threadId == 0 || !GetGUIThreadInfo(threadId, ref info) ||
+            info.flags != 0 || info.hwndCaret != IntPtr.Zero)
             return FocusedWindowType.Invalid;
 
         var cls = GetClassNameString(hwnd);
@@ -444,7 +447,7 @@ internal static class QuickLookNext
         // File Explorer
         if (cls is "ExploreWClass" or "CabinetWClass")
         {
-            if (!IsExplorerSearchBoxFocused())
+            if (!IsExplorerSearchBoxFocused(info.hwndFocus))
                 return FocusedWindowType.Explorer;
         }
 
@@ -452,7 +455,7 @@ internal static class QuickLookNext
         if (cls == "#32770")
         {
             if (FindWindowEx(hwnd, IntPtr.Zero, "DUIViewWndClassName", null) != IntPtr.Zero
-                && !IsExplorerSearchBoxFocused())
+                && !IsExplorerSearchBoxFocused(info.hwndFocus))
                 return FocusedWindowType.Dialog;
         }
 
@@ -461,17 +464,35 @@ internal static class QuickLookNext
 
     // Shell COM (SHDocVw/ShellWindows) must run on an STA thread. Reuse a single
     // dedicated worker instead of creating and joining a new thread on every
-    // call (FocusMonitor polls selection every 500 ms). No WPF Dispatcher here:
+    // call. No WPF Dispatcher here:
     // a plain STA worker + blocking queue matches the previously working
     // thread-per-call behaviour most closely.
-    private static readonly BlockingCollection<ShellRequest> ShellQueue = [];
+    private static readonly BlockingCollection<ShellRequest> ShellQueue = new(8);
     private static readonly Thread SelectionWorker = CreateSelectionWorker();
 
     // v5.6.9: the same worker also answers "which item is under this screen point" for the mouse's
     // middle button, so the queue carries both kinds of request.
-    private abstract class ShellRequest
+    internal abstract class ShellRequest
     {
-        public readonly ManualResetEventSlim Done = new(false);
+        private readonly ManualResetEventSlim _done = new(false);
+        private volatile bool _expired;
+
+        public bool Expired => _expired;
+
+        public bool Submit(int timeoutMs) => SubmitTo(ShellQueue, timeoutMs);
+
+        internal bool SubmitTo(BlockingCollection<ShellRequest> queue, int timeoutMs)
+        {
+            if (!queue.TryAdd(this))
+                return false;
+            if (_done.Wait(timeoutMs))
+                return true;
+
+            // A running COM call cannot be aborted. Skip queued requests and
+            // stop a late folder scan before it changes Explorer's selection.
+            _expired = true;
+            return false;
+        }
 
         public abstract void Run();
 
@@ -479,7 +500,8 @@ internal static class QuickLookNext
         {
             try
             {
-                Run();
+                if (!Expired)
+                    Run();
             }
             catch (Exception e)
             {
@@ -487,7 +509,7 @@ internal static class QuickLookNext
             }
             finally
             {
-                Done.Set();
+                _done.Set();
             }
         }
     }
@@ -496,7 +518,14 @@ internal static class QuickLookNext
     {
         public string Result;
 
-        public override void Run() => Result = ReadSelectionCore();
+        public override void Run()
+        {
+            var path = ReadSelectionCore() ?? string.Empty;
+            if (path.Length > 2 && path[0] == '"' && path[^1] == '"')
+                path = path[1..^1];
+            if (!Expired)
+                Result = ResolveShortcut(path);
+        }
     }
 
     private sealed class ItemAtPointRequest : ShellRequest
@@ -523,7 +552,7 @@ internal static class QuickLookNext
         public bool Moved;
 
         public override void Run() =>
-            Moved = TryMoveSelectionCore(Delta, CurrentFile, out Report, out SelectedPath);
+            Moved = TryMoveSelectionCore(this, Delta, CurrentFile, out Report, out SelectedPath);
     }
 
     private static Thread CreateSelectionWorker()
@@ -547,16 +576,10 @@ internal static class QuickLookNext
     internal static string GetCurrentSelection()
     {
         var request = new SelectionRequest();
-        ShellQueue.Add(request);
-        request.Done.Wait();
+        if (!request.Submit(500))
+            return string.Empty;
 
-        var result = request.Result ?? string.Empty;
-        if (result.Length > 2 && result[0] == '"' && result[^1] == '"')
-        {
-            result = result.Substring(1, result.Length - 2);
-        }
-
-        return ResolveShortcut(result);
+        return request.Result ?? string.Empty;
     }
 
     /// <summary>
@@ -565,11 +588,16 @@ internal static class QuickLookNext
     /// folder windows showing the same names cannot be confused. <paramref name="underCursor"/> is the
     /// window the hook already found under the cursor.
     /// </summary>
-    internal static bool TryGetItemPathAt(int x, int y, IntPtr underCursor, out string path, out string report)
+    internal static bool TryGetItemPathAt(int x, int y, IntPtr underCursor, out string path, out string report, out bool unavailable)
     {
         var request = new ItemAtPointRequest { X = x, Y = y, UnderCursor = underCursor };
-        ShellQueue.Add(request);
-        request.Done.Wait();
+        unavailable = !request.Submit(1000);
+        if (unavailable)
+        {
+            path = string.Empty;
+            report = "shell hit test unavailable";
+            return false;
+        }
 
         path = request.Path ?? string.Empty;
         report = request.Report ?? string.Empty;
@@ -1750,41 +1778,8 @@ internal static class QuickLookNext
 
     // ---- helpers ----------------------------------------------------------
 
-    private static bool IsCursorActivated(IntPtr hwnd)
-    {
-        var threadId = GetWindowThreadProcessId(hwnd, out _);
-
-        var info = new GUITHREADINFO { cbSize = Marshal.SizeOf<GUITHREADINFO>() };
-        if (!GetGUIThreadInfo(threadId, ref info))
-            return false;
-
-        return info.flags != 0 || info.hwndCaret != IntPtr.Zero;
-    }
-
-    private static bool IsExplorerSearchBoxFocused()
-    {
-        var hwnd = GetFocusedControl();
-        if (hwnd == IntPtr.Zero)
-            return false;
-
-        return GetClassNameString(hwnd) == "Windows.UI.Core.CoreWindow";
-    }
-
-    private static IntPtr GetFocusedControl()
-    {
-        var threadId = GetWindowThreadProcessId(GetForegroundWindow(), out _);
-        if (threadId == 0 || !AttachThreadInput(GetCurrentThreadId(), threadId, true))
-            return IntPtr.Zero;
-
-        try
-        {
-            return GetFocus();
-        }
-        finally
-        {
-            AttachThreadInput(GetCurrentThreadId(), threadId, false);
-        }
-    }
+    private static bool IsExplorerSearchBoxFocused(IntPtr focus) =>
+        focus != IntPtr.Zero && GetClassNameString(focus) == "Windows.UI.Core.CoreWindow";
 
     private static string GetClassNameString(IntPtr hwnd)
     {
@@ -1831,15 +1826,6 @@ internal static class QuickLookNext
     /// </summary>
     [DllImport("user32.dll")]
     private static extern bool ClientToScreen(IntPtr hWnd, ref POINT lpPoint);
-
-    [DllImport("user32.dll")]
-    private static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
-
-    [DllImport("user32.dll")]
-    private static extern IntPtr GetFocus();
-
-    [DllImport("kernel32.dll")]
-    private static extern uint GetCurrentThreadId();
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
     private static extern int GetLongPathName(string lpszShortPath, StringBuilder lpszLongPath, int cchBuffer);

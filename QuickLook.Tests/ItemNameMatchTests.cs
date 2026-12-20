@@ -31,6 +31,32 @@ internal class ItemNameMatchTests
 {
     private const string LongName = "2026-10-12-产品评审会议纪要-最终版-含附件清单-修订记录-v3.docx";
 
+    private sealed class ProbeRequest : Match.ShellRequest
+    {
+        internal bool Ran;
+        public override void Run() => Ran = true;
+    }
+
+    public void SlowExplorerDoesNotAccumulateOrReplayAbandonedWork()
+    {
+        using var queue = new System.Collections.Concurrent.BlockingCollection<Match.ShellRequest>(1);
+        var first = new ProbeRequest();
+        Assert.False(first.SubmitTo(queue, 0), "stalled request times out");
+        Assert.True(first.Expired, "timeout retires request");
+        Assert.False(new ProbeRequest().SubmitTo(queue, 0), "full queue rejects new work");
+        queue.Take().Complete();
+        Assert.False(first.Ran, "expired request cannot move Explorer selection");
+        Assert.Equal(0, queue.Count, "no backlog");
+    }
+
+    public void SideButtonsRequireTheSameFileInTheSameFolder()
+    {
+        Assert.True(Match.SameSelectionPath(@"C:\Docs\A.jpg", @"c:\docs\a.JPG"), "case insensitive");
+        Assert.False(Match.SameSelectionPath(@"C:\Docs\A.jpg", @"D:\Docs\A.jpg"), "different folder");
+        Assert.False(Match.SameSelectionPath(@"C:\Docs\A.jpg", @"C:\Docs\A.png"), "hidden extension");
+        Assert.False(Match.SameSelectionPath("", ""), "unresolved item");
+    }
+
     public void TheFileNameItselfIsAnExactMatch()
     {
         Assert.Equal(Match.ItemNameMatch.Exact, Match.MatchItemName("photo.jpg", "photo.jpg"), "same name");

@@ -290,10 +290,17 @@ internal static class PreviewWarmUp
         {
             await YieldToDispatcherAsync(DispatcherPriority.Background);
             var delay = QuietDelayMs(Environment.TickCount64, Volatile.Read(ref _lastPreviewRequestMs));
-            if (delay == 0)
-                return;
+            if (delay > 0)
+            {
+                await Task.Delay(delay);
+                continue;
+            }
 
-            await Task.Delay(delay);
+            var resume = PreviewIdle.Shared.WaitForWarmUpAsync(LowMemoryMode.WillReleaseMemory);
+            if (resume.IsCompleted)
+                return;
+            await resume;
+            // Opening a preview restarted the quiet period.
         }
     }
 

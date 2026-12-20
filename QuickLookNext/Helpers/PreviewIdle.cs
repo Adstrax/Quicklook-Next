@@ -14,12 +14,24 @@ internal sealed class PreviewIdle
     private readonly LatestPreviewRequest _idle = new();
     private int _active;
     private bool _hadPreview;
+    private TaskCompletionSource _resume;
+
+    // Keep the ordinary startup head start. Once the user closes the last
+    // preview, don't load more plugin families into a cooling session.
+    internal Task WaitForWarmUpAsync(bool releaseMemory)
+    {
+        if (!releaseMemory || !_hadPreview || _active > 0)
+            return Task.CompletedTask;
+        return (_resume ??= new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
+    }
 
     internal void Open()
     {
         _idle.Invalidate();
         _hadPreview = true;
         _active++;
+        _resume?.TrySetResult();
+        _resume = null;
     }
 
     internal CancellationToken? Close()

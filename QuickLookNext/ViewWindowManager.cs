@@ -218,7 +218,7 @@ public class ViewWindowManager : IDisposable
                 && (string.IsNullOrEmpty(path) || path == _invokedPath);
             if (hasActivePreview)
                 ClosePreview();
-            else
+            else if (!string.IsNullOrEmpty(path))
                 InvokePreviewCore(path, true, fromShell);
         }
     }
