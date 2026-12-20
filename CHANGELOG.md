@@ -7,6 +7,13 @@
 > - **3.x and earlier** get one line per release here (closely related releases share a line); their
 >   detailed notes are kept in [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md).
 
+## QuickLook-Next 7.7.1
+
+- Coalesce rapid Explorer selection requests and bound the time spent waiting for responses.
+- Release idle preview caches and limit image, PDF, Office and WebView2 retention under memory pressure.
+- After a low-memory idle restart, defer window creation and plugin discovery until the first preview. Load the built-in video plugin on demand.
+- Cancel superseded image and document loads during rapid switching and keep the previous frame visible until the next image is ready.
+
 ## QuickLook-Next 7.7.0
 
 - Keep previews centered on the current monitor when switching between file types.
