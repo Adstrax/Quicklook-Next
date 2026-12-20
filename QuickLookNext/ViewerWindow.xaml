@@ -244,7 +244,6 @@
                                     FontSize="30"
                                     Foreground="{DynamicResource TextFillColorPrimaryBrush}"
                                     Opacity="0.9"
-                                    Spin="{Binding ElementName=mainWindow, Path=ContextObject.IsBusy}"
                                     SpinDuration="1.2"
                                     Text="&#xE72C;">
                 <busyDecorator:SpinIcon.Effect>

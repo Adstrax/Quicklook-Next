@@ -52,6 +52,10 @@ internal sealed class PreviewIdle
     internal Task AfterWarmUpAsync(Dispatcher dispatcher) =>
         BeginWarmUpRelease() is { } token ? ReleaseAsync(dispatcher, token) : Task.CompletedTask;
 
+    // A recent collection may have freed the objects but retained large heap segments.
+    internal static bool ShouldCompact(long allocated, long committed) =>
+        Math.Max(allocated, committed) >= 64 * PreviewCaches.MiB;
+
     private static async Task ReleaseAsync(Dispatcher dispatcher, CancellationToken token)
     {
         try
@@ -66,7 +70,8 @@ internal sealed class PreviewIdle
                 // Collect once after the burst, never on every file switch.
                 _ = Task.Run(() =>
                 {
-                    if (!token.IsCancellationRequested && GC.GetTotalMemory(false) >= 64 * PreviewCaches.MiB)
+                    if (!token.IsCancellationRequested && ShouldCompact(
+                            GC.GetTotalMemory(false), GC.GetGCMemoryInfo().TotalCommittedBytes))
                         GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
                 }, token);
             }, DispatcherPriority.ApplicationIdle, token);

@@ -258,6 +258,7 @@ public partial class ViewerWindow : INotifyPropertyChanged
     private void ArmBusyIndicatorDelay()
     {
         _busyIndicatorDelayTimer.Stop();
+        busySpinner.Spin = false;
         busyIndicatorLayer.Visibility = Visibility.Collapsed;
 
         if (IsClosedWindow ||
@@ -279,6 +280,7 @@ public partial class ViewerWindow : INotifyPropertyChanged
             return;
 
         busyIndicatorLayer.Visibility = Visibility.Visible;
+        busySpinner.Spin = true;
     }
 
     private void RevealWarmWindow()
@@ -298,6 +300,7 @@ public partial class ViewerWindow : INotifyPropertyChanged
     private void HideBusyIndicator()
     {
         StopBusyIndicatorDelay();
+        busySpinner.Spin = false;
         busyIndicatorLayer.Visibility = Visibility.Collapsed;
     }
 

@@ -158,7 +158,10 @@ public static class WindowHelper
         double pxLeft,
         double pxTop,
         double width,
-        double height)
+        double height) => MoveWindow(window, pxLeft, pxTop, width, height, repaint: true);
+
+    public static void MoveWindow(this Window window, double pxLeft, double pxTop,
+        double width, double height, bool repaint)
     {
         var handle = new WindowInteropHelper(window).EnsureHandleSafe();
 
@@ -167,7 +170,7 @@ public static class WindowHelper
             out var pxWidth, out var pxHeight);
 
         // Use absolute location and relative size. WPF will scale the size to the target display
-        User32.MoveWindow(handle, (int)Math.Round(pxLeft), (int)Math.Round(pxTop), pxWidth, pxHeight, true);
+        User32.MoveWindow(handle, (int)Math.Round(pxLeft), (int)Math.Round(pxTop), pxWidth, pxHeight, repaint);
     }
 
     public static Rect GetWindowRectInPixel(this Window window)

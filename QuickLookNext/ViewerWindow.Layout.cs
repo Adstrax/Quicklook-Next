@@ -67,7 +67,8 @@ public partial class ViewerWindow
             return;
 
         timing.Restart();
-        this.MoveWindow(newRect.Left, newRect.Top, newRect.Width, newRect.Height);
+        // Revealing the transparent warm window already schedules a WPF render.
+        this.MoveWindow(newRect.Left, newRect.Top, newRect.Width, newRect.Height, repaint: !_warmShown);
         var moveMs = timing.Elapsed.TotalMilliseconds;
 
         if (App.IsTimingEnabled)
@@ -77,7 +78,8 @@ public partial class ViewerWindow
                 _path ?? string.Empty);
         }
 
-        WriteWindowRectDiag(size, DesktopSizeForNextPlacement());
+        if (App.IsPreviewDiagEnabled)
+            WriteWindowRectDiag(size, DesktopSizeForNextPlacement());
     }
 
     /// <summary>

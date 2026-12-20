@@ -662,17 +662,9 @@ public partial class App : Application
         ThemeManager.Apply(OSThemeHelper.AppsUseDarkTheme() ? ApplicationTheme.Dark : ApplicationTheme.Light);
         RecordStartupPhase("after-theme");
 
-        // v1.2.33: MessageBox patching (Harmony/MonoMod) costs ~1.2 s of UI
-        // thread time on .NET 10, blocking the tray from becoming responsive.
-        // Defer it to a background task: until the patch lands, MessageBox
-        // calls simply use the default WPF dialog (same behavior, different
-        // look), and the patch is process-wide once applied.
-        RunAfterDelay(TimeSpan.FromSeconds(3), () =>
-        {
-            MessageBoxPatcher.Initialize();
-            RecordStartupPhase("messagebox-patch-done");
-        }, "MessageBox patch");
-        RecordStartupPhase("after-messagebox-patch-deferred");
+        // Cold idle has no plugin dialogs. Leave Harmony unloaded until a real session.
+        if (!StartupWarmUp.IsColdIdle)
+            ScheduleMessageBoxPatch();
 
         CheckUpdate();
 
@@ -691,6 +683,21 @@ public partial class App : Application
         // this user actually opens, in the background, while they are still busy
         // elsewhere - see PreviewWarmUp for the measurements behind it.
         Helpers.PreviewWarmUp.Start();
+    }
+
+    internal void ScheduleMessageBoxPatch()
+    {
+        // v1.2.33: MessageBox patching (Harmony/MonoMod) costs ~1.2 s of UI
+        // thread time on .NET 10, blocking the tray from becoming responsive.
+        // Defer it to a background task: until the patch lands, MessageBox
+        // calls simply use the default WPF dialog (same behavior, different
+        // look), and the patch is process-wide once applied.
+        RunAfterDelay(TimeSpan.FromSeconds(3), () =>
+        {
+            MessageBoxPatcher.Initialize();
+            RecordStartupPhase("messagebox-patch-done");
+        }, "MessageBox patch");
+        RecordStartupPhase("after-messagebox-patch-deferred");
     }
 
     private void PresentExceptionReport(Exception exception)

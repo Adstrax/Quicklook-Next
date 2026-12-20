@@ -327,9 +327,10 @@ public partial class ViewerWindow
         // Most plugins know their exact preview size after Prepare. Reveal at that size before View
         // starts doing slower decode/parse work. PDF deliberately keeps the host default until its
         // document parser supplies the page size through ApplyPreferredSizeNow.
-        if (_warmWindowAwaitingReveal &&
+        var revealAfterPrepare = _warmWindowAwaitingReveal &&
             (_customWindowSize != Size.Empty ||
-             ContextObject.PreferredSize != QuickLook.Common.Plugin.ContextObject.DefaultPreviewSize))
+             ContextObject.PreferredSize != QuickLook.Common.Plugin.ContextObject.DefaultPreviewSize);
+        if (revealAfterPrepare)
             RevealWarmWindow();
 
         if (ContextObject.IsBlocked)
@@ -358,9 +359,14 @@ public partial class ViewerWindow
         // resizing early re-fits the old image into the new aspect ratio and
         // shows gray letterbox bands during the load.
         var deferResize = ContextObject.DeferResizeUntilReady && _staleViewerContent != null;
+        // Start the first image decode before WPF renders an empty host.
+        // Switches retain Input priority so newer selections can supersede them.
+        var startBeforeRender = revealAfterPrepare && ContextObject.DeferResizeUntilReady &&
+                                !ContextObject.ShowBusyIndicator && _staleViewerContent == null;
         if (!deferResize)
         {
-            PositionWindow(ComputeWindowSize(clampToDesktop: true));
+            if (!revealAfterPrepare || _customWindowSize != Size.Empty)
+                PositionWindow(ComputeWindowSize(clampToDesktop: true));
             ContextObject.DeferResizeUntilReady = false;
         }
 
@@ -421,7 +427,7 @@ public partial class ViewerWindow
             {
                 exceptionHandler(path, ExceptionDispatchInfo.Capture(e));
             }
-        }, DispatcherPriority.Input);
+        }, startBeforeRender ? DispatcherPriority.DataBind : DispatcherPriority.Input);
     }
 
     private void SetOpenWithButtonAndPath()

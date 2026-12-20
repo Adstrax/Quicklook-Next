@@ -558,6 +558,7 @@ public class ViewWindowManager : IDisposable
         if (Helpers.StartupWarmUp.IsColdIdle)
         {
             Helpers.StartupWarmUp.SetColdIdle(false);
+            (App.Current as App)?.ScheduleMessageBoxPatch();
             ProcessHelper.WriteLog("Low memory mode: preview started a new warm session");
         }
 

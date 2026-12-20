@@ -6,6 +6,14 @@ namespace QuickLook.Tests;
 
 internal class PreviewIdleTests
 {
+    public void IdleCompactionIncludesRetainedSegments()
+    {
+        const long limit = 64L * 1024 * 1024;
+        Assert.False(PreviewIdle.ShouldCompact(0, limit - 1), "small heap");
+        Assert.True(PreviewIdle.ShouldCompact(0, limit), "retained segments");
+        Assert.True(PreviewIdle.ShouldCompact(limit, 0), "allocations since last GC");
+    }
+
     public void WarmUpPausesOnlyAfterTheLastRealPreviewCloses()
     {
         var idle = new PreviewIdle();
