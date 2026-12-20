@@ -52,7 +52,7 @@ public partial class PdfViewerControl : UserControl, INotifyPropertyChanged, IDi
     // The source path is what lets a reopened PDF reuse them; a document loaded
     // from a stream has no stable identity, so it simply never hits the cache.
     private readonly PdfPageBitmapCache _pageCache = PdfPageBitmapCache.Shared;
-    private string _sourcePath;
+    private (string Path, long Length, long Ticks)? _sourceVersion;
 
     // v6.1.3: once a page has settled, the next one is rendered ahead of time.
     // The delay is what keeps a burst of page flips from queueing a render for
@@ -202,7 +202,7 @@ public partial class PdfViewerControl : UserControl, INotifyPropertyChanged, IDi
         _awaitingFirstPage = false;
         _renderedPage = -1;
         _renderedFactor = double.NaN;
-        _sourcePath = null;
+        _sourceVersion = null;
         ++_documentGeneration;
         _prefetchTimer.Stop();
         ++_renderVersion;
@@ -236,7 +236,7 @@ public partial class PdfViewerControl : UserControl, INotifyPropertyChanged, IDi
         _awaitingFirstPage = false;
         _renderedPage = -1;
         _renderedFactor = double.NaN;
-        _sourcePath = null;
+        _sourceVersion = null;
         _lastTilePage = -1;
         _lastTileVisible = Rect.Empty;
 
@@ -368,7 +368,7 @@ public partial class PdfViewerControl : UserControl, INotifyPropertyChanged, IDi
         }
 
         var scale = PdfPageExtension.DisplayScaleFactor();
-        if (TryShowCachedPage(page, targetFactor, scale, pos, restoreScroll, fitOnComplete))
+        if (TryShowCachedPage(page, targetFactor, factor, scale, pos, restoreScroll, fitOnComplete))
             return;
 
         var version = ++_renderVersion;
@@ -462,6 +462,7 @@ public partial class PdfViewerControl : UserControl, INotifyPropertyChanged, IDi
     private bool TryShowCachedPage(
         int page,
         double factor,
+        double viewFactor,
         double scale,
         Point pos,
         bool restoreScroll,
@@ -471,6 +472,8 @@ public partial class PdfViewerControl : UserControl, INotifyPropertyChanged, IDi
             return false;
 
         var image = _pageCache.Find(filePath, length, ticks, page, factor, scale, out var usedFactor);
+        if (image is null && LowMemoryMode && page == 0)
+            image = PdfPageBitmapCache.LastCover.Find(filePath, length, ticks, page, factor, scale, out usedFactor);
         if (image is null)
             return false;
 
@@ -481,7 +484,7 @@ public partial class PdfViewerControl : UserControl, INotifyPropertyChanged, IDi
         // v6.1.5: a cached page can be sharper than the current view. Neighbours
         // only need the zoom the user is actually looking at; rendering them at
         // the sharper factor would spend memory the next page never shows.
-        ApplyRenderedPage(page, usedFactor, image, pos, restoreScroll, fitOnComplete, factor);
+        ApplyRenderedPage(page, usedFactor, image, pos, restoreScroll, fitOnComplete, viewFactor);
         return true;
     }
 
@@ -550,6 +553,8 @@ public partial class PdfViewerControl : UserControl, INotifyPropertyChanged, IDi
             return;
 
         _pageCache.Add(filePath, length, ticks, page, factor, scale, image);
+        if (LowMemoryMode && page == 0)
+            PdfPageBitmapCache.LastCover.Add(filePath, length, ticks, page, factor, scale, image);
     }
 
     private void OnPageViewChanged(object sender, EventArgs e)
@@ -921,29 +926,8 @@ public partial class PdfViewerControl : UserControl, INotifyPropertyChanged, IDi
     /// </summary>
     private bool TryReadSourceStamp(out string filePath, out long length, out long ticks)
     {
-        filePath = string.Empty;
-        length = 0;
-        ticks = 0;
-
-        if (string.IsNullOrEmpty(_sourcePath))
-            return false;
-
-        try
-        {
-            var info = new FileInfo(_sourcePath);
-            if (!info.Exists)
-                return false;
-
-            filePath = info.FullName;
-            length = info.Length;
-            ticks = info.LastWriteTimeUtc.Ticks;
-            return true;
-        }
-        catch (Exception e)
-        {
-            Debug.WriteLine(e.Message);
-            return false;
-        }
+        (filePath, length, ticks) = _sourceVersion.GetValueOrDefault();
+        return _sourceVersion.HasValue;
     }
 
     private bool RenderFactorIsAlreadySufficient(int page, double factor)
@@ -1095,7 +1079,7 @@ public partial class PdfViewerControl : UserControl, INotifyPropertyChanged, IDi
         _awaitingFirstPage = false;
         _renderedPage = -1;
         _renderedFactor = double.NaN;
-        _sourcePath = sourcePath;
+        _sourceVersion = sourcePath == null ? null : wrapper.SourceVersion;
         _lastTilePage = -1;
         _lastTileVisible = Rect.Empty;
         _tileCache.Clear();

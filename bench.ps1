@@ -1,8 +1,9 @@
 # Preview latency benchmark. Run test.ps1 first to build and prepare fixtures.
-# Usage: .\bench.ps1 [-Rounds 20] [-TimeoutSeconds 10]
+# Usage: .\bench.ps1 [-Rounds 20] [-TimeoutSeconds 10] [-Direct]
 param(
     [ValidateRange(1, 1000)][int]$Rounds = 20,
-    [ValidateRange(1, 120)][int]$TimeoutSeconds = 10
+    [ValidateRange(1, 120)][int]$TimeoutSeconds = 10,
+    [switch]$Direct
 )
 
 $ErrorActionPreference = 'Stop'
@@ -46,9 +47,30 @@ function Find-Timestamp([string]$Log, [string]$Suffix, [datetime]$Since) {
     }
 }
 
+# Direct mode measures the resident preview pipeline without the cost of
+# launching another executable. Use the same suffix limit as InstanceIdentity.
+if ($Direct) {
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $pipeName = "QuickLookNext.App.Pipe.$sid.$($instance.Substring(0, 31))"
+    Write-Host 'Direct pipe requests (excluding command-line process startup)'
+}
+
 function Measure-Preview([string]$Scenario, [string]$Path) {
     $requested = [datetime]::UtcNow
-    & $exe $Path | Out-Null
+    if ($Direct) {
+        $client = [IO.Pipes.NamedPipeClientStream]::new('.', $pipeName, [IO.Pipes.PipeDirection]::Out)
+        try {
+            $client.Connect($TimeoutSeconds * 1000)
+            $message = [Text.Encoding]::UTF8.GetBytes("QuickLookNext.App.PipeMessages.Invoke|$Path|`n")
+            $client.Write($message, 0, $message.Length)
+        }
+        finally {
+            $client.Dispose()
+        }
+    }
+    else {
+        & $exe $Path | Out-Null
+    }
     $deadline = $requested.AddSeconds($TimeoutSeconds)
     do {
         $ready = Find-Timestamp $timing $Path $requested
@@ -73,7 +95,9 @@ function Get-Percentile($Values, [double]$Percentile) {
     }
 }
 
-$resident = Start-Process -FilePath $exe -ArgumentList '/autorun', '/test-timing', '/test-startup' -WindowStyle Hidden -Environment $childEnvironment -PassThru
+$launchArgs = @('/autorun', '/test-timing', '/test-startup')
+if ($Direct) { $launchArgs += '/test-no-focusmonitor' }
+$resident = Start-Process -FilePath $exe -ArgumentList $launchArgs -WindowStyle Hidden -Environment $childEnvironment -PassThru
 $results = [System.Collections.Generic.List[object]]::new()
 $originalSuffix = $env:QL_INSTANCE_SUFFIX
 try {

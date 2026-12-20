@@ -342,12 +342,11 @@ public class ViewWindowManager : IDisposable
 
         var window = EnsureViewerWindow();
         var switching = window.IsVisible && !string.IsNullOrEmpty(_invokedPath);
+        var settleDelayMs = switching && coalesceSelectionBurst
+            ? _switchCadence.GetDelayMs(Environment.TickCount64, window.HasReadyPreview(_invokedPath))
+            : 0;
         if (switching)
             window.QuiescePreview();
-
-        var settleDelayMs = switching && coalesceSelectionBurst
-            ? _switchCadence.GetDelayMs(Environment.TickCount64)
-            : 0;
 
         _invokedPath = path;
         var request = _requests.Begin();

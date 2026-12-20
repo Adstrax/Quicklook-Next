@@ -39,7 +39,7 @@ internal sealed class PreviewSwitchCadence
     /// Records this selection request and returns how long to wait before loading it. A switch
     /// after a pause returns zero, so normal navigation does not pay the burst delay.
     /// </summary>
-    internal int GetDelayMs(long nowMs)
+    internal int GetDelayMs(long nowMs, bool previousReady = false)
     {
         var previous = _lastRequestMs;
         _lastRequestMs = nowMs;
@@ -48,7 +48,10 @@ internal sealed class PreviewSwitchCadence
             return 0;
 
         var elapsed = Math.Max(0, nowMs - previous);
-        return elapsed >= BurstWindowMs ? 0 : BurstWindowMs - (int)elapsed;
+        // Once a frame has landed, accept ordinary key repeat (~30 Hz).
+        // A queued or still-decoding selection keeps the longer settle window.
+        int window = previousReady ? 33 : BurstWindowMs;
+        return elapsed >= window ? 0 : window - (int)elapsed;
     }
 
     /// <summary>The next preview starts a new navigation session without a settle delay.</summary>

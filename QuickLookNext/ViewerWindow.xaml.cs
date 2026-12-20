@@ -183,7 +183,6 @@ public partial class ViewerWindow : Window
                 _previewLease = false;
                 _ = Helpers.PreviewIdle.Shared.ReleaseWhenIdleAsync(Dispatcher);
             }
-            _pluginMoreMenuEntries.Clear();
             _contentPlugin = null;
             _staleViewerContent = null;
             ContextObject.PendingViewerContent = null;
@@ -224,6 +223,12 @@ public partial class ViewerWindow : Window
         buttonCloseWindow.Click += (_, _) =>
         {
             Close();
+        };
+
+        buttonOpen.ToolTipOpening += (_, _) =>
+        {
+            if (!string.IsNullOrEmpty(_path))
+                SetOpenWithButtonAndPath();
         };
 
         buttonOpen.Click += (_, _) =>

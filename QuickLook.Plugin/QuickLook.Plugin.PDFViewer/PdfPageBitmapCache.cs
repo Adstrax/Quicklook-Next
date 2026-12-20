@@ -59,7 +59,16 @@ internal sealed class PdfPageBitmapCache
     internal static readonly PdfPageBitmapCache Shared =
         new(maxEntries: 8, maxBytes: QuickLook.Common.Plugin.PreviewCaches.PdfBytes, maxSingleBytes: 32L * 1024 * 1024);
 
-    static PdfPageBitmapCache() => QuickLook.Common.Plugin.PreviewCaches.IdleTrim += Shared.Clear;
+    // A rapid switch back can reuse the last cover until GC reclaims it.
+    // The low-memory path never roots a bitmap between previews.
+    internal static readonly PdfPageBitmapCache LastCover =
+        new(1, 16L << 20, 16L << 20, weakOnly: true);
+
+    static PdfPageBitmapCache()
+    {
+        QuickLook.Common.Plugin.PreviewCaches.IdleTrim += Shared.Clear;
+        QuickLook.Common.Plugin.PreviewCaches.IdleTrim += LastCover.Clear;
+    }
 
     private sealed class Entry
     {
@@ -70,19 +79,21 @@ internal sealed class PdfPageBitmapCache
         internal double Factor;
         internal double Scale;
         internal BitmapSource Image;
+        internal WeakReference<BitmapSource> WeakImage;
         internal long Bytes;
         internal long Used;
     }
 
     private readonly object _sync = new();
     private readonly List<Entry> _entries = [];
+    private readonly bool _weakOnly;
     private readonly int _maxEntries;
     private readonly long _maxBytes;
     private readonly long _maxSingleBytes;
     private long _bytes;
     private long _clock;
 
-    internal PdfPageBitmapCache(int maxEntries, long maxBytes, long maxSingleBytes)
+    internal PdfPageBitmapCache(int maxEntries, long maxBytes, long maxSingleBytes, bool weakOnly = false)
     {
         if (maxEntries <= 0)
             throw new ArgumentOutOfRangeException(nameof(maxEntries));
@@ -91,6 +102,7 @@ internal sealed class PdfPageBitmapCache
         if (maxSingleBytes <= 0)
             throw new ArgumentOutOfRangeException(nameof(maxSingleBytes));
 
+        _weakOnly = weakOnly;
         _maxEntries = maxEntries;
         _maxBytes = Math.Max(maxBytes, maxSingleBytes);
         _maxSingleBytes = maxSingleBytes;
@@ -138,6 +150,7 @@ internal sealed class PdfPageBitmapCache
         lock (_sync)
         {
             Entry best = null;
+            BitmapSource result = null;
             foreach (var entry in _entries)
             {
                 if (entry.Page != page ||
@@ -153,7 +166,13 @@ internal sealed class PdfPageBitmapCache
                     continue;
 
                 if (best is null || entry.Factor < best.Factor)
+                {
+                    var candidate = entry.Image;
+                    if (candidate == null && !entry.WeakImage.TryGetTarget(out candidate))
+                        continue;
                     best = entry;
+                    result = candidate;
+                }
             }
 
             if (best is null)
@@ -163,7 +182,7 @@ internal sealed class PdfPageBitmapCache
             if (touch)
                 best.Used = ++_clock;
             usedFactor = best.Factor;
-            return best.Image;
+            return result;
         }
     }
 
@@ -221,7 +240,8 @@ internal sealed class PdfPageBitmapCache
                 Page = page,
                 Factor = factor,
                 Scale = scale,
-                Image = image,
+                Image = _weakOnly ? null : image,
+                WeakImage = _weakOnly ? new WeakReference<BitmapSource>(image) : null,
                 Bytes = bytes,
                 Used = ++_clock,
             });

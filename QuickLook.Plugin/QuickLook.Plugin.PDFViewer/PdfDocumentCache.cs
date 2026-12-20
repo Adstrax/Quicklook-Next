@@ -53,6 +53,7 @@ internal static class PdfDocumentCache
         if (!document.IsCacheable ||
             !TryNormalize(path, out var fullPath) ||
             !TryCapture(fullPath, out var length, out var ticks) ||
+            document.SourceVersion != (fullPath, length, ticks) ||
             length > MaxReusableFileBytes)
         {
             document.Dispose();

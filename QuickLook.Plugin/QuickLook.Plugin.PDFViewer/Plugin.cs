@@ -85,36 +85,51 @@ public sealed class Plugin : IViewer, IPreviewQuiesce
         // Don't load the document just to size the window. View loads it once
         // and resizes afterwards, so the PDF is not parsed twice.
         context.PreferredSize = ContextObject.DefaultPreviewSize;
+        context.DeferResizeUntilReady = true;
     }
 
     public void View(string path, ContextObject context)
     {
-        _pdfControl = new PdfViewerControl();
-        context.ViewerContent = _pdfControl;
-
-        // v6.1.3: the previous preview of this exact file version left its parsed
-        // document behind, so there is nothing to copy or parse.
-        _pdfControl.LowMemoryMode = _lowMemoryMode;
-
-        if (!_lowMemoryMode && PdfDocumentCache.TryTake(path, out var cached))
+        // Parse in parallel with panel construction. Register delivery only
+        // after the panel exists, even if a constructor pumps dispatcher events.
+        PdfDocumentWrapper cached = null;
+        Task<PdfDocumentWrapper> loading = null;
+        var token = CancellationToken.None;
+        if (_lowMemoryMode || !PdfDocumentCache.TryTake(path, out cached))
         {
-            ApplyDocument(cached, path, context);
-            return;
+            _load = new CancellationTokenSource();
+            token = _load.Token;
+            loading = Task.Run(() =>
+            {
+                using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                return new PdfDocumentWrapper(stream, null, token);
+            }, token);
         }
 
-        // v3.23.0: parsing a large PDF (Pdfium) can take hundreds of ms. Run
-        // it off the UI thread so the preview window stays responsive (close /
-        // scroll / switch) while the document loads; the parsed document is
-        // applied back on the UI thread when ready.
-        var control = _pdfControl;
-        var dispatcher = control.Dispatcher;
-        _load = new CancellationTokenSource();
-        var token = _load.Token;
-        _ = Task.Run(() =>
+        try
         {
-            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-            return new PdfDocumentWrapper(stream, null, token);
-        }, token).ContinueWith(t =>
+            _pdfControl = new PdfViewerControl { LowMemoryMode = _lowMemoryMode };
+        }
+        catch
+        {
+            _load?.Cancel();
+            cached?.Dispose();
+            throw;
+        }
+        finally
+        {
+            if (loading != null)
+                CompleteLoad(loading, token, path, context, Dispatcher.CurrentDispatcher);
+        }
+
+        if (cached != null)
+            ApplyDocument(cached, path, context);
+    }
+
+    private void CompleteLoad(Task<PdfDocumentWrapper> loading, CancellationToken token,
+        string path, ContextObject context, Dispatcher dispatcher)
+    {
+        _ = loading.ContinueWith(t =>
         {
             var result = BackgroundTaskResult<PdfDocumentWrapper>.Read(t);
             if (token.IsCancellationRequested)
@@ -128,7 +143,7 @@ public sealed class Plugin : IViewer, IPreviewQuiesce
             {
                 dispatcher.BeginInvoke(new Action(() =>
                 {
-                    if (_disposed || !ReferenceEquals(_pdfControl, control))
+                    if (_disposed || token.IsCancellationRequested || _pdfControl == null)
                     {
                         if (result.IsSuccess)
                             result.Value.Dispose();
@@ -180,6 +195,8 @@ public sealed class Plugin : IViewer, IPreviewQuiesce
     {
         try
         {
+            // Keep the previous preview visible during the file copy and parse.
+            context.ViewerContent = _pdfControl;
             _pdfControl.FirstPagePresented += OnFirstPagePresented;
             _pdfControl.LoadPdf(document, deferPageRender: true, sourcePath: path);
 
@@ -327,6 +344,7 @@ public sealed class Plugin : IViewer, IPreviewQuiesce
         // reflecting into QuickLookNext.ViewerWindow's private
         // ResizeAndCentreExistingWindow method. The plugin only needs
         // QuickLook.Common, so host internals can change freely again.
-        context.ApplyPreferredSizeNow();
+        if (context.ApplyPreferredSizeNow())
+            context.DeferResizeUntilReady = false;
     }
 }

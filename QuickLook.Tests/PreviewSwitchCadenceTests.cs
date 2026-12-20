@@ -24,6 +24,15 @@ namespace QuickLook.Tests;
 /// </summary>
 internal class PreviewSwitchCadenceTests
 {
+    public void CompletedFrameAcceptsKeyRepeatButPendingWorkStillCoalesces()
+    {
+        var cadence = new PreviewSwitchCadence();
+        cadence.GetDelayMs(1000);
+        Assert.Equal(0, cadence.GetDelayMs(1034, previousReady: true), "rendered frame");
+        Assert.Equal(26, cadence.GetDelayMs(1068, previousReady: false), "slow decoder");
+        Assert.Equal(23, cadence.GetDelayMs(1078, previousReady: true), "very rapid events still settle");
+    }
+
     public void TheFirstSwitchIsImmediate()
     {
         var cadence = new PreviewSwitchCadence();

@@ -25,6 +25,34 @@ internal class PdfPageBitmapCacheTests
     private const long FileTicks = 638_000_000_000_000_000L;
     private const string FilePath = @"C:\documents\paper.pdf";
 
+    public void WeakCoverRequiresTheSameFileVersionScaleAndResolution()
+    {
+        var cache = new PdfPageBitmapCache(1, 4096, 4096, weakOnly: true);
+        var image = Bitmap(10, 10);
+        cache.Add(FilePath, FileLength, FileTicks, 0, 1.25, 1, image);
+        Assert.True(ReferenceEquals(image, cache.Find(FilePath, FileLength, FileTicks, 0, 1, 1, out var used)),
+            "live cover reused");
+        Assert.Equal(1.25, used, "overscan is retained");
+        Assert.True(cache.Find(FilePath, FileLength, FileTicks + 1, 0, 1, 1, out _) == null, "edited");
+        Assert.True(cache.Find(FilePath, FileLength, FileTicks, 0, 1, 2, out _) == null, "monitor changed");
+        Assert.True(cache.Find(FilePath, FileLength, FileTicks, 0, 2, 1, out _) == null, "more detail needed");
+        cache.Clear();
+        Assert.True(cache.Find(FilePath, FileLength, FileTicks, 0, 1, 1, out _) == null, "trimmed");
+        System.GC.KeepAlive(image);
+    }
+
+    public void WeakCoverDoesNotPreventCollection()
+    {
+        var cache = new PdfPageBitmapCache(1, 4096, 4096, weakOnly: true);
+        AddTemporaryCover(cache);
+        System.GC.Collect();
+        Assert.True(cache.Find(FilePath, FileLength, FileTicks, 0, 1, 1, out _) == null, "collected cover misses");
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static void AddTemporaryCover(PdfPageBitmapCache cache) =>
+        cache.Add(FilePath, FileLength, FileTicks, 0, 1, 1, Bitmap(10, 10));
+
     public void PrefetchProbeDoesNotDisplaceTheLastViewedPage()
     {
         var cache = new PdfPageBitmapCache(2, 4096, 2048);

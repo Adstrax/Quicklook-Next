@@ -234,6 +234,9 @@ public partial class ViewerWindow
         }
     }
 
+    internal bool HasReadyPreview(string path) =>
+        _path == path && _showGate.IsCurrent(_completedViewVersion) && !ContextObject.IsBusy;
+
     internal void BeginShow(IViewer matchedPlugin, string path,
         Action<string, ExceptionDispatchInfo> exceptionHandler)
     {
@@ -342,25 +345,13 @@ public partial class ViewerWindow
             return;
         }
 
-        // v3.22.0: the "Open / Open with" tooltip and share-button visibility
-        // come from the shell-association lookup (AssocQueryString /
-        // FileVersionInfo), which can take a few milliseconds on a cold
-        // registry/disk cache. Defer it to Background priority so it never
-        // delays the spinner / first content frame; the click handlers still
-        // resolve the association themselves, so the buttons stay fully
-        // usable while the hint updates.
-        Dispatcher.BeginInvoke(() =>
-        {
-            if (IsVisible && _path == path)
-                SetOpenWithButtonAndPath();
-        }, DispatcherPriority.Background);
+        // Resolve shell associations only when the tooltip actually opens.
+        buttonOpen.ToolTip = Path.GetFileName(path);
 
         // Show the spinner only for plugins that did not opt out (images and
         // videos set ShowBusyIndicator=false in Prepare to avoid the spinner).
         ContextObject.ShowBusyIndicator &= _staleViewerContent == null;
         ContextObject.IsBusy = true;
-
-        var newSize = ComputeWindowSize(clampToDesktop: true);
 
         // v1.2.14: when switching to an image, keep the window (and the old
         // image) at its current size until the new first frame is decoded -
@@ -369,7 +360,7 @@ public partial class ViewerWindow
         var deferResize = ContextObject.DeferResizeUntilReady && _staleViewerContent != null;
         if (!deferResize)
         {
-            PositionWindow(newSize);
+            PositionWindow(ComputeWindowSize(clampToDesktop: true));
             ContextObject.DeferResizeUntilReady = false;
         }
 
@@ -423,31 +414,8 @@ public partial class ViewerWindow
                 matchedPlugin.View(path, ContextObject);
                 App.RecordPreviewPhase("view-done", path);
 
-                // Initialize the more menu
-                ClearMoreMenuEntries();
-                var pluginManager = PluginManager.GetInstance();
-                pluginManager.EnsureLoaded();
-                foreach (var plugin in
-                    pluginManager.GetLoadedPluginsSnapshot()
-                        .GroupBy(x => x.ToString()).Select(g => g.First()) // DistinctBy plugin name
-                        .OrderBy(p => p.Priority)) // OrderBy plugin priority
-                {
-                    if (plugin.ToString() == Plugin.ToString())
-                    {
-                        if (Plugin is IMoreMenu moreMenu && moreMenu.MenuItems is not null)
-                        {
-                            AddPluginMoreMenu(moreMenu.MenuItems);
-                        }
-                        continue;
-                    }
-                    else
-                    {
-                        if (plugin is IMoreMenuExtended moreMenu && moreMenu.MenuItems is not null)
-                        {
-                            AddPluginMoreMenu(moreMenu.MenuItems);
-                        }
-                    }
-                }
+                if (_showGate.IsCurrent(showVersion))
+                    _completedViewVersion = showVersion;
             }
             catch (Exception e)
             {

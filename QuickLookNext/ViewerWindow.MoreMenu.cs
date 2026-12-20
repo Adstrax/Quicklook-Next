@@ -43,16 +43,36 @@ namespace QuickLookNext;
 
 public partial class ViewerWindow
 {
-    // v1.2.9: plugin-provided More menu items, snapshotted into the unified
-    // Mica menu (TrayMenuWindow) every time the menu is opened.
-    private readonly List<TrayMenuEntry> _pluginMoreMenuEntries = new();
+    private long _completedViewVersion;
 
-    private void ClearMoreMenuEntries()
+    // Build a snapshot only for the currently displayed plugin. A switch can
+    // invalidate a queued View before its menu commands have been initialized.
+    private void AppendPluginCommands(List<TrayMenuEntry> entries)
     {
-        _pluginMoreMenuEntries.Clear();
+        if (Plugin == null || !_showGate.IsCurrent(_completedViewVersion))
+            return;
+
+        var active = Plugin.ToString();
+        var plugins = PluginManager.GetInstance().GetLoadedPluginsSnapshot()
+            .DistinctBy(p => p.ToString()).OrderBy(p => p.Priority);
+        foreach (var plugin in plugins)
+        {
+            try
+            {
+                var items = plugin.ToString() == active
+                    ? (Plugin as IMoreMenu)?.MenuItems
+                    : (plugin as IMoreMenuExtended)?.MenuItems;
+                if (items != null)
+                    AddPluginMoreMenu(entries, items);
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine(ex);
+            }
+        }
     }
 
-    private void AddPluginMoreMenu(IEnumerable<IMenuItem> moreMenu)
+    private static void AddPluginMoreMenu(List<TrayMenuEntry> entries, IEnumerable<IMenuItem> moreMenu)
     {
         foreach (IMenuItem item in moreMenu)
         {
@@ -60,7 +80,7 @@ public partial class ViewerWindow
 
             if (item.IsSeparator)
             {
-                _pluginMoreMenuEntries.Add(TrayMenuEntry.Separator);
+                entries.Add(TrayMenuEntry.Separator);
                 continue;
             }
 
@@ -70,7 +90,7 @@ public partial class ViewerWindow
             var command = item.Command;
             var parameter = item.CommandParameter;
 
-            _pluginMoreMenuEntries.Add(new TrayMenuEntry
+            entries.Add(new TrayMenuEntry
             {
                 Header = item.Header?.ToString(),
                 Icon = ResolveMenuIcon(item.Icon),
@@ -116,11 +136,10 @@ public partial class ViewerWindow
             },
         };
 
-        if (_pluginMoreMenuEntries.Count > 0)
-        {
-            entries.Add(TrayMenuEntry.Separator);
-            entries.AddRange(_pluginMoreMenuEntries);
-        }
+        var builtInCount = entries.Count;
+        AppendPluginCommands(entries);
+        if (entries.Count > builtInCount)
+            entries.Insert(builtInCount, TrayMenuEntry.Separator);
 
         return entries;
     }
