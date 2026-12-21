@@ -226,9 +226,9 @@ WebView2 自研渲染；固定浅色纸面、阅读舒适，圆角与主题和�
 2. 选中文件按 **空格** 预览，**Esc** 关闭；预览窗口支持置顶、跨预览拖拽内容
 3. 托盘图标右键可切换主题 / 背景 / 语言、管理插件、检查更新等
 
-> **系统要求**：需要 [.NET 11 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/11.0)
-> （Windows 11 或 Windows 10 LTSC）。安装器会在写入文件前检查 x64 桌面运行时；
-> 便携版也需要预先安装；未安装 .NET 11 时应用不会启动。
+> **系统要求**：Windows 11 或 Windows 10 LTSC。安装包、便携版和所需的 .NET 桌面运行时请见
+> [最新发布说明](https://github.com/Adstrax/Quicklook-Next/releases/latest)；旧版以对应版本的发布说明为准。安装器会在写入文件前检查所需的 x64 桌面运行时，
+> 便携版需自行安装。从源码编译请见[构建](#构建)。
 
 ## 构建
 

@@ -8,8 +8,7 @@
 >
 > 一句话：Windows 上的空格键文件预览工具，QuickLook 的衍生版，免费开源。
 > 26 个内置插件覆盖图片 / 视频 / PDF / Office / 压缩包 / 字体 / 数据库 / 3D 等；
-> 毛玻璃 + Win11 原生圆角；下载 `QuickLook-Next-Setup.exe` 安装后即可使用，
-> 需先装 .NET 11 桌面运行时。
+> 毛玻璃 + Win11 原生圆角。安装包和运行时要求见[最新发布说明](https://github.com/Adstrax/Quicklook-Next/releases/latest)。
 
 > A **UI-polished and feature-complete** edition of [QuickLook](https://github.com/QL-Win/QuickLook)
 > (ported to .NET 11, based on the 4.5.0 codebase).
@@ -275,10 +274,11 @@ fixes or implements is noted where there is one.
 3. Right-click the tray icon to switch theme / backdrop / language, manage
    plugins, check for updates, etc.
 
-> **Requirements**: [.NET 11 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/11.0)
-> on Windows 11 or Windows 10 LTSC. Setup checks the x64 Desktop Runtime before
-> changing any files; portable builds also need it installed. The app will not
-> start without .NET 11.
+> **Requirements**: Windows 11 or Windows 10 LTSC. See the [latest release notes](https://github.com/Adstrax/Quicklook-Next/releases/latest)
+> for the installer, portable ZIP, and required .NET Desktop Runtime. For an older
+> version, check its own release notes. Setup checks for the required x64 Desktop
+> Runtime before changing any files; portable users must install it themselves.
+> To build from source, see [Building](#building).
 
 ## Building
 
