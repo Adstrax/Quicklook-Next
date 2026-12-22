@@ -472,12 +472,30 @@ foreach ($locale in 'en', 'zh-CN', 'zh-TW') {
 # v3.41.0: update prompt - open the real dialog with a fake release; in smoke mode it closes itself after
 # 2 seconds and writes a diagnostic (material + size + button labels + UI language), which the assertions
 # below use for the material and the strings.
-$dialogDiag = Join-Path $smoke 'update-dialog.txt'
+# Keep this offline fixture separate from the manual download/install hooks.
+$promptDir = Join-Path $smoke 'update-prompt'
+New-Item -ItemType Directory -Force -Path $promptDir | Out-Null
+@{
+    tag_name = '9.9.9'
+    name = 'QuickLook-Next 9.9.9'
+    body = 'Smoke test release notes.'
+    html_url = 'https://example.invalid/releases/9.9.9'
+} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $promptDir 'fake-release.json') -Encoding UTF8
+$dialogDiag = Join-Path $promptDir 'update-dialog.txt'
 Remove-Item -LiteralPath $dialogDiag -Force -ErrorAction SilentlyContinue
-Start-Process -FilePath $exe -ArgumentList '/test-update-prompt'
-for ($i = 0; $i -lt 30 -and -not (Test-Path -LiteralPath $dialogDiag); $i++) { Start-Sleep -Milliseconds 300 }
-$dialogText = if (Test-Path -LiteralPath $dialogDiag) { Get-Content -LiteralPath $dialogDiag -Raw } else { '' }
-Get-Process -Name 'QuickLook-Next' -ErrorAction SilentlyContinue | Stop-Process -Force
+$previousSmokeDir = $env:QL_SMOKE_DIR
+try {
+    $env:QL_SMOKE_DIR = $promptDir
+    $prompt = Start-Process -FilePath $exe -ArgumentList '/test-update-prompt' -PassThru
+} finally {
+    $env:QL_SMOKE_DIR = $previousSmokeDir
+}
+try {
+    for ($i = 0; $i -lt 30 -and -not (Test-Path -LiteralPath $dialogDiag); $i++) { Start-Sleep -Milliseconds 300 }
+    $dialogText = if (Test-Path -LiteralPath $dialogDiag) { Get-Content -LiteralPath $dialogDiag -Raw } else { '' }
+} finally {
+    if (-not $prompt.HasExited) { Stop-Process -InputObject $prompt -Force -ErrorAction SilentlyContinue }
+}
 
 Assert ($dialogText -match 'accent-applied=True') 'update dialog uses the same material as the tray menu'
 Assert ($dialogText -match 'material=(host-backdrop|acrylic)') 'update dialog reported the material it used'
