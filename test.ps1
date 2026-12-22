@@ -228,13 +228,10 @@ Add-XlsxEntry $pptxZip 'ppt/slides/_rels/slide2.xml.rels' '<?xml version="1.0" e
 $pptxZip.Dispose()
 $pptxFs.Dispose()
 
-# v5.0.9: a truncated video for the "unplayable media must not crash the app" guard.
-if (Test-Path -LiteralPath (Join-Path $smoke 'test.mp4')) {
-    $videoBytes = [IO.File]::ReadAllBytes((Join-Path $smoke 'test.mp4'))
-    [IO.File]::WriteAllBytes(
-        (Join-Path $smoke 'test-corrupt.mp4'),
-        $videoBytes[0..([int]($videoBytes.Length * 0.4))])
-}
+# A partial fast-start MP4 may still play. Write only the 16-byte ISO file
+# type box (ftyp/isom), with no movie box or media tracks to render.
+[IO.File]::WriteAllBytes((Join-Path $smoke 'test-corrupt.mp4'), [byte[]](
+    0, 0, 0, 16, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d, 0, 0, 0, 0))
 
 # ---------- 4. Start + plugin loading ----------
 Write-Host "== 4/9 Start and verify plugin loading ==" -ForegroundColor Cyan
@@ -287,9 +284,7 @@ if (Test-Path (Join-Path $smoke 'test.mp4')) {
 # raised on WPFMediaKit's own worker thread, and touching the visual tree from there used to
 # kill the process. The entry expects a log line - the failure has to be reported, not
 # silently swallowed - but the process-alive assertion above is the actual guard.
-if (Test-Path (Join-Path $smoke 'test-corrupt.mp4')) {
-    $previews += @{ File = 'test-corrupt.mp4'; Title = 'test-corrupt.mp4'; ExpectLog = $true }
-}
+$previews += @{ File = 'test-corrupt.mp4'; Title = 'test-corrupt.mp4'; ExpectLog = $true }
 if (Test-Path (Join-Path $smoke 'test.pdf')) {
     $previews += @{ File = 'test.pdf'; Title = 'test.pdf' }
 }
@@ -321,7 +316,17 @@ foreach ($pv in $previews) {
         Assert (($titles -join ' ') -match [regex]::Escape($pv.Title)) "preview window appeared: $($pv.Title)"
     }
     if ($pv.ExpectLog) {
-        Assert ((Get-LogLength) -gt $before) "previewing $label logged an error (expected: corrupt file)"
+        # Match this preview's failure, excluding stale entries and unrelated errors.
+        $log = $logLocations | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+        $newLog = ''
+        if ($log) {
+            $bytes = [IO.File]::ReadAllBytes($log)
+            if ($bytes.Length -gt $before) {
+                $newLog = [Text.Encoding]::UTF8.GetString($bytes, $before, $bytes.Length - $before)
+            }
+        }
+        $expected = 'Video preview failed for "[^"\r\n]*[\\/]' + [regex]::Escape($label) + '"'
+        Assert ($newLog -match $expected) "previewing $label logged an error (expected: corrupt file)"
     }
     else {
         Assert ((Get-LogLength) -eq $before) "previewing $label produced no errors (no new log entries)"
