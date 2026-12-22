@@ -31,7 +31,7 @@ using System.Windows.Media;
 
 namespace QuickLook.Plugin.TextViewer;
 
-public partial class Plugin : IViewer, IMoreMenu
+public partial class Plugin : IViewer, IMoreMenu, IPreviewQuiesce
 {
     /// <summary>
     /// RichTextBox parses the whole RTF document on the UI thread. Past this
@@ -53,6 +53,19 @@ public partial class Plugin : IViewer, IMoreMenu
         ".md", ".markdown", ".mdx", ".mmd", ".mkd", ".mdwn", ".mdown", ".mdc",
         ".qmd", ".rmd", ".rmarkdown", ".apib", ".mdtxt", ".mdtext",
         ".adoc", ".asciidoc", ".asc", ".ad", ".ipynb", ".mermaid", ".rst", ".restructuredtext",
+    };
+
+    // These formats have a dedicated viewer even when the file is damaged.
+    // Content sniffing must not turn a broken Office package into a text file:
+    // that used to make the first preview show raw bytes in the text editor
+    // while a later preview, after OfficeViewer had loaded, showed Office's
+    // own error page.
+    private static readonly HashSet<string> OfficeViewerExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".doc", ".docx", ".docm", ".odt",
+        ".xls", ".xlsx", ".xlsm", ".xlsb", ".ods",
+        ".ppt", ".pptx", ".pptm", ".odp",
+        ".vsd", ".vsdx",
     };
 
     private TextViewerPanel _tvp;
@@ -79,6 +92,12 @@ public partial class Plugin : IViewer, IMoreMenu
         if (MarkdownViewerExtensions.Contains(Path.GetExtension(path)))
             return false;
 
+        // Office files stay with OfficeViewer even when their container is
+        // damaged. This keeps routing deterministic before the lazy plugin has
+        // finished loading and preserves the dedicated failure surface.
+        if (OfficeViewerExtensions.Contains(Path.GetExtension(path)))
+            return false;
+
         if (WellKnownExtensions.Contains(Path.GetExtension(path)))
             return true;
 
@@ -96,7 +115,7 @@ public partial class Plugin : IViewer, IMoreMenu
 
     public void Prepare(string path, ContextObject context)
     {
-        context.PreferredSize = new Size { Width = 800, Height = 600 };
+        context.PreferredSize = ContextObject.DefaultPreviewSize;
     }
 
     public void View(string path, ContextObject context)
@@ -166,6 +185,8 @@ public partial class Plugin : IViewer, IMoreMenu
             Margin = new Thickness(24),
         };
     }
+
+    public void Quiesce() => _tvp?.Dispose();
 
     public void Cleanup()
     {

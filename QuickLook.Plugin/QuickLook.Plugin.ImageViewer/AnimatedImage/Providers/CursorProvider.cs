@@ -15,8 +15,6 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-using ImageMagick;
-using ImageMagick.Formats;
 using QuickLook.Common.Helpers;
 using QuickLook.Common.Plugin;
 using System;
@@ -25,7 +23,6 @@ using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Linq;
-using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
@@ -33,6 +30,7 @@ using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using PixelFormat = System.Drawing.Imaging.PixelFormat;
+using Size = System.Windows.Size;
 
 namespace QuickLook.Plugin.ImageViewer.AnimatedImage.Providers;
 
@@ -41,7 +39,12 @@ namespace QuickLook.Plugin.ImageViewer.AnimatedImage.Providers;
 /// </summary>
 internal class CursorProvider : ImageMagickProvider
 {
-    private bool _isPlaying;
+    private readonly object _animationSync = new();
+    private CursorAnimation _animation;
+    private Task _animationTask;
+    private CancellationTokenSource _animationCancellation;
+    private WriteableBitmap _animatedBitmap;
+    private int _animationGeneration;
 
     public CursorProvider(Uri path, MetaProvider meta, ContextObject contextObject) : base(path, meta, contextObject)
     {
@@ -86,204 +89,262 @@ internal class CursorProvider : ImageMagickProvider
     }
 #endif
 
-    public override Task<BitmapSource> GetRenderedFrame(int index)
+    public override Task<BitmapSource> GetThumbnail(Size renderSize)
+        => GetThumbnail(renderSize, CancellationToken.None);
+
+    public override Task<BitmapSource> GetThumbnail(
+        Size renderSize,
+        CancellationToken cancellationToken)
     {
-        return new Task<BitmapSource>(() =>
-        {
-            var settings = new MagickReadSettings
-            {
-                BackgroundColor = MagickColors.None,
-                Defines = new DngReadDefines
-                {
-                    OutputColor = DngOutputColor.SRGB,
-                    UseCameraWhiteBalance = true,
-                    DisableAutoBrightness = false,
-                }
-            };
+        return new Task<BitmapSource>(() => LoadCursorFrame(cancellationToken));
+    }
 
-            try
-            {
-                if (Path.LocalPath.EndsWith(".ani", StringComparison.OrdinalIgnoreCase))
-                {
-                    return AnimatedCursor(Path.LocalPath);
-                }
+    public override Task<BitmapSource> GetRenderedFrame(int index)
+        => GetRenderedFrame(index, CancellationToken.None);
 
-                return base.GetRenderedFrame();
-            }
-            catch (Exception e)
-            {
-                ProcessHelper.WriteLog(e.ToString());
-                return null;
-            }
-        });
+    public override Task<BitmapSource> GetRenderedFrame(
+        int index,
+        CancellationToken cancellationToken)
+    {
+        return new Task<BitmapSource>(() => LoadCursorFrame(cancellationToken));
     }
 
     public override void Pause()
     {
-        _isPlaying = false;
+        lock (_animationSync)
+        {
+            _animationGeneration++;
+            _animationCancellation?.Cancel();
+        }
     }
 
     public override void Dispose()
     {
-        _isPlaying = false;
+        Pause();
         base.Dispose();
     }
 
-    public BitmapSource AnimatedCursor(string path)
-    {
-        var aniCursor = AniCursorLoader.LoadAniCursor(path);
-        var frames = aniCursor.ToArray();
-        var animatedImg = new AniCursor(frames, frames.Count());
-
-        var writeableBitmap = Application.Current.Dispatcher.Invoke(() =>
-        {
-            var frame = animatedImg.Frames.ElementAt(0);
-            var bitmap = frame.Bitmap;
-            return bitmap.ToWriteableBitmap();
-        });
-
-        _isPlaying = true;
-        _ = Task.Factory.StartNew(() =>
-        {
-            while (_isPlaying)
-            {
-                foreach (var frame in animatedImg.Frames)
-                {
-                    if (!_isPlaying) break;
-
-                    writeableBitmap.Dispatcher.Invoke(() =>
-                    {
-                        var bitmap = frame.Bitmap;
-                        bitmap.CopyToWriteableBitmap(writeableBitmap);
-                    });
-
-                    Thread.Sleep((int)frame.Duration);
-                }
-            }
-
-            animatedImg?.Dispose();
-            animatedImg = null;
-        }, TaskCreationOptions.LongRunning);
-
-        return writeableBitmap;
-    }
-
-    public static Cursor GetCursor(string path)
+    private BitmapSource LoadCursorFrame(CancellationToken cancellationToken)
     {
         try
         {
-            Cursor customCursor = new(path);
-            return customCursor;
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (Path.LocalPath.EndsWith(".ani", StringComparison.OrdinalIgnoreCase))
+                return StartAnimatedCursor(cancellationToken);
+
+            using var bitmap = CursorAnimationDecoder.DecodeShellIcon(Path.LocalPath);
+            cancellationToken.ThrowIfCancellationRequested();
+            var frame = bitmap.ToWriteableBitmap();
+            frame.Freeze();
+            return frame;
+        }
+        catch (OperationCanceledException)
+        {
+            return null;
+        }
+        catch (Exception e)
+        {
+            ProcessHelper.WriteLog(e.ToString());
+            return null;
+        }
+    }
+
+    private WriteableBitmap StartAnimatedCursor(CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+
+        lock (_animationSync)
+        {
+            if (_animationTask is { IsCompleted: false } && _animatedBitmap != null)
+                return _animatedBitmap;
+
+            CursorAnimation animation = null;
+            try
+            {
+                var data = CursorAnimationDecoder.ReadFile(Path.LocalPath, cancellationToken);
+                animation = CreateAnimation(data, cancellationToken);
+                var writeableBitmap = Application.Current.Dispatcher.Invoke(
+                    () => animation.Frames[animation.Steps[0].IconIndex].ToWriteableBitmap());
+
+                cancellationToken.ThrowIfCancellationRequested();
+
+                _animationCancellation?.Cancel();
+
+                var generation = ++_animationGeneration;
+                var stop = new CancellationTokenSource();
+                _animation = animation;
+                _animatedBitmap = writeableBitmap;
+                _animationCancellation = stop;
+                _animationTask = RunAnimationAsync(
+                    animation, writeableBitmap, generation, stop.Token);
+
+                animation = null;
+                return writeableBitmap;
+            }
+            finally
+            {
+                animation?.Dispose();
+            }
+        }
+    }
+
+    private async Task RunAnimationAsync(
+        CursorAnimation animation,
+        WriteableBitmap writeableBitmap,
+        int generation,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            for (var index = 1; ; index = (index + 1) % animation.Frames.Count)
+            {
+                var step = animation.Steps[index];
+                await Task.Delay(step.Duration, cancellationToken).ConfigureAwait(false);
+
+                await writeableBitmap.Dispatcher.InvokeAsync(() =>
+                {
+                    if (generation != _animationGeneration || cancellationToken.IsCancellationRequested)
+                        return;
+
+                    animation.Frames[step.IconIndex].CopyToWriteableBitmap(writeableBitmap);
+                });
+            }
+        }
+        catch (OperationCanceledException)
+        {
         }
         catch (Exception e)
         {
             ProcessHelper.WriteLog(e.ToString());
         }
-        return null;
-    }
-}
-
-file static class AniCursorLoader
-{
-    public static IEnumerable<AniCursorFrame> LoadAniCursor(string aniFilePath)
-    {
-        using var fs = new FileStream(aniFilePath, FileMode.Open, FileAccess.Read);
-        using var reader = new BinaryReader(fs);
-
-        reader.BaseStream.Seek(16, SeekOrigin.Begin);
-        int totalFrames = reader.ReadInt16();
-
-        // TODO: Implement animated images
-        _ = totalFrames;
-
-        // TODO: Show only first frame now
-        nint hIcon = IntPtr.Zero;
-
-        try
-        {
-            // Get the first frame
-            hIcon = NativeMethods.ExtractIcon(IntPtr.Zero, aniFilePath, 0);
-
-            if (hIcon != IntPtr.Zero)
-            {
-                using Icon icon = Icon.FromHandle(hIcon);
-                Bitmap bitmap = icon.ToBitmap();
-                yield return new AniCursorFrame(bitmap, 0);
-            }
-        }
         finally
         {
-            if (hIcon != IntPtr.Zero)
-                NativeMethods.DestroyIcon(hIcon);
+            lock (_animationSync)
+            {
+                if (ReferenceEquals(_animation, animation))
+                    _animation = null;
+            }
+
+            animation.Dispose();
         }
     }
-}
 
-file static class NativeMethods
-{
-    [DllImport("shell32.dll", SetLastError = true)]
-    public static extern nint ExtractIcon(nint hInst, string lpszExeFileName, int nIconIndex);
-
-    [DllImport("user32.dll", SetLastError = true)]
-    public static extern bool DestroyIcon(nint hIcon);
-}
-
-file sealed class AniCursor(IEnumerable<AniCursorFrame> frames, int? frameCount = null) : IDisposable
-{
-    public bool IsDisposed = false;
-
-    public void Dispose(bool disposing)
+    private static CursorAnimation CreateAnimation(
+        CursorAnimationData data,
+        CancellationToken cancellationToken)
     {
-        if (IsDisposed)
-            return;
+        var decoded = new List<Bitmap>(data.Icons.Count);
+        var sourceIndexes = new List<int>(data.Icons.Count);
 
-        if (disposing)
-        {
-            // Free any other managed objects here.
-            FrameCount = 0;
-            Frames = [];
-        }
-
-        // Free any unmanaged objects here.
-        IsDisposed = true;
-    }
-
-    public void Dispose()
-    {
-        Dispose(true);
-        GC.SuppressFinalize(this);
-    }
-
-    ~AniCursor()
-    {
-        Dispose(false);
-    }
-
-    public IEnumerable<AniCursorFrame> Frames { get; private set; } = frames;
-
-    public int FrameCount { get; private set; } = frameCount ?? frames.Count();
-
-    public AniCursorFrame GetFrame(int frameIndex)
-    {
         try
         {
-            return Frames.ElementAtOrDefault(frameIndex);
-        }
-        catch { }
+            for (var index = 0; index < data.Icons.Count; index++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
 
-        return null;
+                try
+                {
+                    decoded.Add(CursorAnimationDecoder.DecodeIcon(data.Icons[index]));
+                    sourceIndexes.Add(index);
+                }
+                catch (Exception e)
+                {
+                    ProcessHelper.WriteLog(e.ToString());
+                }
+            }
+
+            if (decoded.Count == 0)
+                throw new InvalidDataException("None of the animated-cursor frames could be decoded.");
+
+            var remap = new Dictionary<int, int>();
+            for (var index = 0; index < sourceIndexes.Count; index++)
+                remap[sourceIndexes[index]] = index;
+
+            var steps = data.Steps
+                .Where(step => remap.ContainsKey(step.IconIndex))
+                .Select(step => new CursorAnimationStep(remap[step.IconIndex], step.Duration))
+                .ToList();
+
+            if (steps.Count == 0)
+                steps.Add(new CursorAnimationStep(0, TimeSpan.FromMilliseconds(10)));
+
+            return new CursorAnimation(decoded, steps);
+        }
+        catch
+        {
+            foreach (var bitmap in decoded)
+                bitmap.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Load a cursor without blocking the UI thread indefinitely.
+    /// <see cref="Cursor"/> construction can hang after some Windows updates.
+    /// </summary>
+    public static Cursor GetCursor(string path)
+    {
+        Cursor result = null;
+        Exception error = null;
+
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                result = new Cursor(path);
+            }
+            catch (Exception e)
+            {
+                error = e;
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "QuickLook.CursorLoader"
+        };
+
+        try
+        {
+            thread.SetApartmentState(ApartmentState.STA);
+            thread.Start();
+
+            if (!thread.Join(TimeSpan.FromSeconds(2)))
+            {
+                ProcessHelper.WriteLog(
+                    $"Timed out loading cursor '{path}'. " +
+                    "This may be caused by a Windows update affecting cursor handling.");
+                return null;
+            }
+        }
+        catch (Exception e)
+        {
+            ProcessHelper.WriteLog(e.ToString());
+            return null;
+        }
+
+        if (error != null)
+            ProcessHelper.WriteLog(error.ToString());
+
+        return result;
     }
 }
 
-file sealed class AniCursorFrame(Bitmap frame, uint duration) : IDisposable
+internal sealed class CursorAnimation : IDisposable
 {
-    public Bitmap Bitmap { get; set; } = frame;
+    public CursorAnimation(IReadOnlyList<Bitmap> frames, IReadOnlyList<CursorAnimationStep> steps)
+    {
+        Frames = frames;
+        Steps = steps;
+    }
 
-    public uint Duration { get; set; } = duration;
+    public IReadOnlyList<Bitmap> Frames { get; }
+    public IReadOnlyList<CursorAnimationStep> Steps { get; }
 
     public void Dispose()
     {
-        Bitmap?.Dispose();
+        foreach (var frame in Frames)
+            frame.Dispose();
     }
 }
 
@@ -293,23 +354,14 @@ file static class Extension
     {
         if (bitmap == null) throw new ArgumentNullException(nameof(bitmap));
 
-        var pixelFormat = bitmap.PixelFormat;
         var width = bitmap.Width;
         var height = bitmap.Height;
-
-        var wpfPixelFormat = pixelFormat switch
-        {
-            PixelFormat.Format32bppArgb => PixelFormats.Bgra32,
-            PixelFormat.Format24bppRgb => PixelFormats.Bgr24,
-            _ => throw new NotSupportedException($"Unsupported PixelFormat: {pixelFormat}")
-        };
-
-        var writeableBitmap = new WriteableBitmap(width, height, 96, 96, wpfPixelFormat, null);
+        var writeableBitmap = new WriteableBitmap(width, height, 96, 96, PixelFormats.Bgra32, null);
 
         var bitmapData = bitmap.LockBits(
             new Rectangle(0, 0, width, height),
             ImageLockMode.ReadOnly,
-            pixelFormat);
+            PixelFormat.Format32bppArgb);
 
         try
         {
@@ -336,14 +388,13 @@ file static class Extension
 
     public static void CopyToWriteableBitmap(this Bitmap bitmap, WriteableBitmap writeableBitmap)
     {
-        var pixelFormat = bitmap.PixelFormat;
         var width = bitmap.Width;
         var height = bitmap.Height;
 
         var bitmapData = bitmap.LockBits(
             new Rectangle(0, 0, width, height),
             ImageLockMode.ReadOnly,
-            pixelFormat);
+            PixelFormat.Format32bppArgb);
 
         try
         {

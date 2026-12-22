@@ -35,6 +35,21 @@ namespace QuickLook.Tests;
 /// </summary>
 internal class PreviewWindowSizingTests
 {
+    public void ColdShowRequiresAnUnblockedMeasuredSize()
+    {
+        var context = new ContextObject { FitMinimumWindowToContent = true };
+        Assert.False(PreviewWindowSizing.CanShowMeasured(context), "placeholder");
+        context.PreferredSize = new Size(0, 50);
+        Assert.False(PreviewWindowSizing.CanShowMeasured(context), "empty width");
+        context.PreferredSize = new Size(280, 616);
+        Assert.True(PreviewWindowSizing.CanShowMeasured(context), "measured portrait");
+        context.IsBlocked = true;
+        Assert.False(PreviewWindowSizing.CanShowMeasured(context), "blocked");
+        context.IsBlocked = false;
+        context.FitMinimumWindowToContent = false;
+        Assert.False(PreviewWindowSizing.CanShowMeasured(context), "ordinary layout");
+    }
+
     // 3840x2160 at 250% - the laptop panel, in DIP.
     private static readonly Size Screen4KAt250 = new(3840 / 2.5, 2160 / 2.5);
 
@@ -87,6 +102,46 @@ internal class PreviewWindowSizingTests
         Assert.True(Math.Abs(size.Width - 1536d) < 0.01d,
             $"the window uses 80% of the work area width, got {size.Width:0.##}");
         Assert.Equal(750d, size.Height, "the natural short-side height is kept");
+    }
+
+    public void AThinLandscapeStripKeepsItsAspectRatioAndBecomesReadable()
+    {
+        var content = new Size(248, 63);
+        var size = PreviewWindowSizing.FitLongImageWithin(content, ScreenFullHd, 0.8d);
+
+        Assert.True(size.Height >= 200d,
+            $"the strip must clear the viewer's minimum readable height, got {size.Height:0.##}");
+        Assert.True(size.Width < ScreenFullHd.Width * 0.8d,
+            "a small strip should not request a full-width window with a tiny picture inside");
+        Assert.True(Math.Abs(size.Width / size.Height - content.Width / content.Height) < 0.001d,
+            "the window follows the strip's aspect ratio instead of leaving large blank areas");
+    }
+
+    public void AThinPortraitStripIsNotSquashedIntoTheMinimumWindowWidth()
+    {
+        var content = new Size(68, 800);
+        var size = PreviewWindowSizing.FitLongImageWithin(content, ScreenFullHd, 0.8d);
+
+        Assert.True(size.Width > content.Width,
+            "a very thin portrait strip is enlarged to a readable width");
+        Assert.True(Math.Abs(size.Height - ScreenFullHd.Height * 0.8d) < 0.01d,
+            "the window uses the available height and leaves the long axis scrollable");
+        Assert.True(size.Width < ScreenFullHd.Width,
+            "the readable short edge does not consume the whole desktop width");
+    }
+
+    public void ThinStripsStayReadableOnSmallerScreensToo()
+    {
+        var desktop = new Size(1280, 720);
+        var landscape = PreviewWindowSizing.FitLongImageWithin(
+            new Size(248, 63), desktop, 0.8d);
+        var portrait = PreviewWindowSizing.FitLongImageWithin(
+            new Size(68, 800), desktop, 0.8d);
+
+        Assert.True(landscape.Height >= 200d,
+            "a landscape strip still clears the viewer's minimum height");
+        Assert.True(portrait.Width >= 400d,
+            "a portrait strip still clears the viewer's minimum width");
     }
 
     public void LongImageSizingLeavesOrdinaryImagesOnTheContainedPath()
@@ -251,6 +306,60 @@ internal class PreviewWindowSizingTests
 
         Assert.False(context.RefitToHostDesktop(), "no fit request was ever made");
         Assert.Equal(453d, context.PreferredSize.Width, "the fixed size is untouched");
+    }
+
+    public void PdfRefitPreservesThePageAndRailChoice()
+    {
+        var page = new Size(595, 842);
+        foreach (var rail in new[] { false, true })
+        {
+            var context = new ContextObject { HostDesktopSize = ScreenFullHd };
+            context.SetPreferredPageSize(page, rail);
+            context.HostDesktopSize = new Size(960, 720);
+            Assert.True(context.RefitToHostDesktop(), "PDF follows the smaller display");
+            Assert.Equal(DocumentWindowSizing.FitPageAndRail(page, context.HostDesktopSize, 0.9, rail),
+                context.PreferredSize, "only multi-page PDFs reserve a rail");
+            Assert.False(context.RefitToHostDesktop(), "repeated placement is stable");
+        }
+    }
+
+    public void WordKeepsA4ReadingAreaAndRefitsOnNarrowScreens()
+    {
+        var paper = new Size(612, 792);
+        var context = new ContextObject { HostDesktopSize = ScreenFullHd };
+        context.SetPreferredWordSize(paper);
+        var size = context.PreferredSize;
+        Assert.True(Math.Abs((size.Width - 256) / size.Height - 210d / 297d) < 1e-9,
+            "outline is separate from the A4 reading area");
+        context.HostDesktopSize = new Size(600, 900);
+        Assert.True(context.RefitToHostDesktop(), "Word follows the new monitor");
+        Assert.True(context.PreferredSize.Width <= 600, "outline and paper stay on screen");
+        context.HostDesktopSize = ScreenFullHd;
+        context.RefitToHostDesktop();
+        Assert.Equal(size, context.PreferredSize, "round trip has no accumulated scaling");
+    }
+
+    public void FixedSizeSupersedesDocumentAndImageFits()
+    {
+        var context = new ContextObject { HostDesktopSize = ScreenFullHd };
+        context.SetPreferredWordSize(new Size(595, 842));
+        context.PreferredSize = new Size(460, 216);
+        context.HostDesktopSize = new Size(900, 700);
+        Assert.False(context.RefitToHostDesktop(), "explicit panel size wins");
+        Assert.Equal(new Size(460, 216), context.PreferredSize, "fixed panel retained");
+        context.SetPreferredSizeFit(new Size(3000, 2000), 0.8);
+        context.PreferredSize = ContextObject.DefaultPreviewSize;
+        context.HostDesktopSize = ScreenFullHd;
+        Assert.False(context.RefitToHostDesktop(), "image fallback cancels the fit");
+    }
+
+    public void ResetClearsPageSizingBeforeTheNextPreview()
+    {
+        var context = new ContextObject { HostDesktopSize = ScreenFullHd };
+        context.SetPreferredPageSize(new Size(595, 842), true);
+        context.Reset();
+        context.HostDesktopSize = new Size(900, 700);
+        Assert.False(context.RefitToHostDesktop(), "previous document size forgotten");
     }
 
     public void TheFitRequestIsForgottenBetweenPreviews()

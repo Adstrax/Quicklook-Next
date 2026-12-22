@@ -13,6 +13,7 @@ using QuickLook.Plugin.Shared;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
@@ -42,8 +43,10 @@ public abstract class OfficePanelBase : UserControl, IDisposable
 
     private readonly Border _paper;
     private readonly WebView2 _webView;
+    private bool _waitingForFirstFrame;
     private readonly System.Drawing.Color _pageColour;
     private readonly string _pageHex;
+    private readonly LatestPreviewRequest _contentRequests = new();
     private EventHandler<CoreWebView2WebMessageReceivedEventArgs> _messageHandler;
     private string _imageFolder;
     private bool _quiesced;
@@ -64,26 +67,34 @@ public abstract class OfficePanelBase : UserControl, IDisposable
     /// the page's own colour does not.
     /// </para>
     /// </summary>
-    protected OfficePanelBase(WpfColor? surface = null)
+    protected OfficePanelBase(WpfColor? surface = null, bool dockNavigation = false)
     {
         // Opaque, so the v3.17.0 "transparent WebView2 composites to black" issue cannot reappear.
         var page = surface ?? WpfColor.FromRgb(0xFF, 0xFF, 0xFF);
         _pageColour = System.Drawing.Color.FromArgb(page.A, page.R, page.G, page.B);
         _pageHex = $"#{page.R:X2}{page.G:X2}{page.B:X2}";
+        DockNavigation = dockNavigation;
 
         // v3.34.0: take a warm control from the pool instead of creating a new
         // Chromium controller for every document (~300-400 ms each).
         _webView = WebView2ControlPool.Acquire();
+        _waitingForFirstFrame = DockNavigation;
+        if (_waitingForFirstFrame)
+        {
+            // Keep the HWND loaded and laid out at its final size while it navigates.
+            // Moving it outside the preview hides its unpainted surface.
+            _webView.Margin = new Thickness(-16384, 0, 16384, 0);
+        }
         // v5.7.1: the page's colour, which is the colour the control is asked to use for the area its page
         // will fill. Measured, this property does not actually reach the surface the browser shows while it
         // has no frame - set to pure red, the frames of that window stayed RGB 18,18,18 with not one red
         // pixel - which is why the panel also lays a sheet and navigates to a document instead of handing
         // the page over as a string (see LaySheetAsync and NavigatePage).
-        _webView.DefaultBackgroundColor = _pageColour;
+        _webView.DefaultBackgroundColor = DockNavigation ? System.Drawing.Color.Transparent : _pageColour;
 
         _paper = new Border
         {
-            Background = new SolidColorBrush(page),
+            Background = DockNavigation ? Brushes.Transparent : new SolidColorBrush(page),
             Child = _webView,
         };
 
@@ -180,6 +191,7 @@ public abstract class OfficePanelBase : UserControl, IDisposable
 
     /// <summary>What the rail currently shows, so a selection can be acted on.</summary>
     protected IReadOnlyList<OfficeNavEntry> Navigation { get; private set; } = [];
+    private bool DockNavigation { get; }
 
     /// <summary>
     /// v5.7.0: a rail row was picked. The default scrolls the page to the row's anchor, which is what Word's
@@ -256,7 +268,7 @@ public abstract class OfficePanelBase : UserControl, IDisposable
     /// which is what keeps the sheet that is already on screen up until the page can paint (see
     /// OfficeImageStore.SaveHtml). Falls back to the string hand-over when the file cannot be written.
     /// </summary>
-    private void NavigatePage(string html)
+    private void NavigatePage(string html, CancellationToken request)
     {
         // A page that carries no pictures (the spreadsheet) arrives without a folder of its own; one is made
         // here so that page still gets the document navigation, which is what keeps the black band away.
@@ -266,20 +278,20 @@ public abstract class OfficePanelBase : UserControl, IDisposable
         var name = OfficeImageStore.SaveHtml(_imageFolder, html);
         if (name is null)
         {
-            Navigate(html);
+            _ = NavigateWhenReadyAsync(html, null, request);
             return;
         }
 
-        _ = NavigateWhenReadyAsync(null, $"https://{ImageHost}/{name}");
+        _ = NavigateWhenReadyAsync(null, $"https://{ImageHost}/{name}", request);
     }
 
-    private async Task NavigateWhenReadyAsync(string html, string url)
+    private async Task NavigateWhenReadyAsync(string html, string url, CancellationToken request = default)
     {
         const int attempts = 3;
 
         for (var attempt = 1; attempt <= attempts; attempt++)
         {
-            if (_disposed || _quiesced)
+            if (_disposed || _quiesced || request.IsCancellationRequested)
                 return;
 
             try
@@ -288,6 +300,8 @@ public abstract class OfficePanelBase : UserControl, IDisposable
             }
             catch (Exception e)
             {
+                if (request.IsCancellationRequested)
+                    return;
                 ProcessHelper.WriteLog(
                     $"[OfficePanel] CoreWebView2 init failed (attempt {attempt}/{attempts}): {e.GetBaseException().Message}");
 
@@ -297,7 +311,7 @@ public abstract class OfficePanelBase : UserControl, IDisposable
                     return;
                 }
 
-                if (_disposed || _quiesced)
+                if (_disposed || _quiesced || request.IsCancellationRequested)
                     return;
 
                 // v3.36.0: restart our Chromium process group before retrying.
@@ -307,21 +321,22 @@ public abstract class OfficePanelBase : UserControl, IDisposable
                 continue;
             }
 
-            if (_disposed || _quiesced)
+            if (_disposed || _quiesced || request.IsCancellationRequested)
                 return;
 
             // v5.7.1: the sheet goes down first, and this waits for it, because the order between the two is
             // what the whole thing depends on - the sheet is only worth anything if it paints before the
             // document's page takes the surface (see LaySheetAsync). It costs what a blank page costs to load.
-            await Dispatcher.InvokeAsync(LaySheetAsync).Task.Unwrap();
+            if (!DockNavigation)
+                await Dispatcher.InvokeAsync(LaySheetAsync).Task.Unwrap();
 
-            if (_disposed || _quiesced)
+            if (_disposed || _quiesced || request.IsCancellationRequested)
                 return;
 
             // Touching CoreWebView2 requires the UI thread.
             await Dispatcher.InvokeAsync(() =>
             {
-                if (_disposed || _quiesced || _webView.CoreWebView2 == null)
+                if (_disposed || _quiesced || request.IsCancellationRequested || _webView.CoreWebView2 == null)
                     return;
 
                 // v5.7.0: the pictures this page references live in a temp folder; the page asks for them
@@ -361,6 +376,7 @@ public abstract class OfficePanelBase : UserControl, IDisposable
                     _webView.CoreWebView2.WebMessageReceived += _messageHandler;
                 }
 
+                PrepareFirstFrame();
                 if (url is null)
                     _webView.NavigateToString(html);
                 else
@@ -368,6 +384,26 @@ public abstract class OfficePanelBase : UserControl, IDisposable
             });
 
             return;
+        }
+    }
+
+    private void PrepareFirstFrame()
+    {
+        if (!_waitingForFirstFrame)
+            return;
+
+        var core = _webView.CoreWebView2;
+        core.NavigationCompleted -= RevealFirstFrame;
+        core.NavigationCompleted += RevealFirstFrame;
+    }
+
+    private void RevealFirstFrame(object sender, CoreWebView2NavigationCompletedEventArgs args)
+    {
+        _webView.CoreWebView2.NavigationCompleted -= RevealFirstFrame;
+        if (!_disposed && !_quiesced)
+        {
+            _waitingForFirstFrame = false;
+            _webView.Margin = new Thickness(0);
         }
     }
 
@@ -382,17 +418,11 @@ public abstract class OfficePanelBase : UserControl, IDisposable
 
         try
         {
-            Content = new TextBlock
-            {
-                Text = TranslationHelper.Get("WEBVIEW2_INIT_FAILED",
-                    failsafe: "The WebView2 component failed to initialize.\nRestart the app; if that does not help, delete UserData\\WebView2_Data in the program folder and try again.",
-                    domain: System.Reflection.Assembly.GetExecutingAssembly().GetName().Name),
-                TextWrapping = TextWrapping.Wrap,
-                TextAlignment = TextAlignment.Center,
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(24),
-            };
+            Content = OfficeFailureView.CreateMessage(
+                "The document preview could not start.",
+                TranslationHelper.Get("WEBVIEW2_INIT_FAILED",
+                    failsafe: "The WebView2 component failed to initialize. Restart the app; if that does not help, delete UserData\\WebView2_Data in the program folder and try again.",
+                    domain: System.Reflection.Assembly.GetExecutingAssembly().GetName().Name));
         }
         catch
         {
@@ -410,25 +440,58 @@ public abstract class OfficePanelBase : UserControl, IDisposable
     /// <see cref="OfficePanelContent"/> rather than a bare string.
     /// </para>
     /// </summary>
-    protected void NavigateAsync(Func<OfficePanelContent> build)
+    protected void NavigateAsync(Func<OfficePanelContent> build) =>
+        NavigateAsync(_ => build());
+
+    protected void NavigateAsync(Func<CancellationToken, OfficePanelContent> build)
     {
+        if (_disposed || _quiesced)
+            return;
+
         var dispatcher = Dispatcher;
+        var request = _contentRequests.Begin();
 
-        _ = Task.Run(build).ContinueWith(t =>
+        _ = Task.Run(() => build(request), request).ContinueWith(t =>
         {
-            dispatcher.BeginInvoke(() =>
+            var result = OfficePanelContentTaskResult.Read(t);
+            if (request.IsCancellationRequested)
             {
-                if (_disposed || _quiesced)
-                    return;
+                result.Discard();
+                return;
+            }
 
-                if (t.IsFaulted || t.Result is null)
+            try
+            {
+                dispatcher.BeginInvoke(() =>
                 {
-                    ReportRenderFailure(t.Exception);
-                    return;
-                }
+                    if (_disposed || _quiesced || !_contentRequests.IsCurrent(request))
+                    {
+                        result.Discard();
+                        return;
+                    }
 
-                ApplyContent(t.Result);
-            });
+                    if (result.State == OfficePanelContentTaskState.Canceled)
+                    {
+                        ProcessHelper.WriteLog(
+                            $"[OfficePanel] background page build was canceled: {result.Error}");
+                        return;
+                    }
+
+                    if (!result.IsSuccess)
+                    {
+                        ReportRenderFailure(result.Error);
+                        return;
+                    }
+
+                    ApplyContent(result.Content, request);
+                });
+            }
+            catch (Exception e)
+            {
+                result.Discard();
+                ProcessHelper.WriteLog(
+                    $"[OfficePanel] could not dispatch a rendered page: {e.GetBaseException().Message}");
+            }
         }, TaskScheduler.Default);
     }
 
@@ -436,8 +499,15 @@ public abstract class OfficePanelBase : UserControl, IDisposable
     /// v6.7.1: puts the document and its floating navigation in place. The picture folder from the previous
     /// page is dropped here - each preview owns its folder for as long as it is on screen.
     /// </summary>
-    private void ApplyContent(OfficePanelContent content)
+    private void ApplyContent(OfficePanelContent content, CancellationToken request)
     {
+        if (content.RenderError is not null)
+        {
+            OfficeImageStore.Cleanup(content.ImageFolder);
+            ReportRenderFailure(content.RenderError, content.Html);
+            return;
+        }
+
         var previousFolder = _imageFolder;
         _imageFolder = content.ImageFolder;
         if (!string.IsNullOrEmpty(previousFolder) && previousFolder != _imageFolder)
@@ -445,10 +515,13 @@ public abstract class OfficePanelBase : UserControl, IDisposable
 
         Navigation = content.Navigation ?? [];
 
-        NavigatePage(OfficePanelNavigation.Inject(content.Html, Navigation, content.SelectedIndex));
+        NavigatePage(OfficePanelNavigation.Inject(content.Html, Navigation, content.SelectedIndex, DockNavigation), request);
     }
 
-    private void ReportRenderFailure(Exception error, bool initializationFailure = false)
+    private void ReportRenderFailure(
+        Exception error,
+        string failureHtml = null,
+        bool initializationFailure = false)
     {
         if (_disposed || _reportedRenderFailure)
             return;
@@ -470,34 +543,46 @@ public abstract class OfficePanelBase : UserControl, IDisposable
 
         if (initializationFailure)
             ShowInitializationFailure();
+        else if (!string.IsNullOrWhiteSpace(failureHtml))
+            Navigate(failureHtml);
         else
-            Navigate(ErrorHtml(error));
+            Navigate(OfficeErrorPage.Build(
+                "This document cannot be read.",
+                OfficeFailureDetails.Describe(error),
+                _pageHex));
     }
 
     public void Dispose()
     {
+        if (_disposed)
+            return;
+        Quiesce();
         _disposed = true;
 
         var control = _webView;
         var folder = _imageFolder;
         _imageFolder = null;
 
-        if (!string.IsNullOrEmpty(folder))
-            OfficeImageStore.Cleanup(folder);
-        if (control?.CoreWebView2 is not null)
+        var reusable = true;
+        try
         {
-            try
+            if (control?.CoreWebView2 is { } core)
             {
                 if (_messageHandler is not null)
-                    control.CoreWebView2.WebMessageReceived -= _messageHandler;
+                    core.WebMessageReceived -= _messageHandler;
+                core.NavigationCompleted -= RevealFirstFrame;
+                if (!string.IsNullOrEmpty(folder))
+                    core.ClearVirtualHostNameToFolderMapping(ImageHost);
             }
-            catch (Exception e)
-            {
-                Debug.WriteLine(e.Message);
-            }
+        }
+        catch (Exception e)
+        {
+            reusable = false;
+            Debug.WriteLine(e.Message);
         }
 
         _messageHandler = null;
+        OfficeImageStore.Cleanup(folder);
 
         if (_paper.Child != null && ReferenceEquals(_paper.Child, control))
             _paper.Child = null;
@@ -507,8 +592,12 @@ public abstract class OfficePanelBase : UserControl, IDisposable
 
         // v3.29.0/v3.34.0: stop tracking so the idle recycler counts this control
         // as gone, then hand it back to the pool.
+        control.Margin = new Thickness(0);
         WebView2Lifecycle.Unregister(control);
-        WebView2ControlPool.Release(control);
+        if (reusable)
+            WebView2ControlPool.Release(control);
+        else
+            WebView2ControlPool.Discard(control);
     }
 
     /// <summary>
@@ -520,6 +609,7 @@ public abstract class OfficePanelBase : UserControl, IDisposable
         if (_disposed || _quiesced)
             return;
 
+        _contentRequests.Invalidate();
         _quiesced = true;
 
         try
@@ -532,13 +622,4 @@ public abstract class OfficePanelBase : UserControl, IDisposable
         }
     }
 
-    private static string ErrorHtml(Exception error)
-    {
-        return
-            """
-            <!DOCTYPE html><html><head><meta charset="utf-8">
-            <style>body{margin:24px;font-family:'Segoe UI',sans-serif;font-size:14px;color:#C42B1C}</style>
-            </head><body><div>This document cannot be read (the file may be corrupt or in an unsupported format).</div></body></html>
-            """ + (error is null ? string.Empty : $"<!-- {error.Message} -->");
-    }
 }

@@ -17,6 +17,7 @@
 
 using System;
 using System.IO;
+using System.Threading;
 using PdfiumViewer;
 
 namespace QuickLook.Plugin.PDFViewer;
@@ -24,16 +25,47 @@ namespace QuickLook.Plugin.PDFViewer;
 public class PdfDocumentWrapper : IDisposable
 {
     public PdfDocumentWrapper(Stream stream, string password = null)
-    {
-        PdfStream = new MemoryStream((int)stream.Length);
-        stream.CopyTo(PdfStream);
+        : this(stream, password, CancellationToken.None) { }
 
-        PdfDocument = PdfDocument.Load(PdfStream, password);
+    internal PdfDocumentWrapper(Stream stream, string password, CancellationToken cancellation)
+    {
+        // Capture the identity of the open file, not a later replacement at the
+        // same path. Streams without a stable identity stay out of shared caches.
+        var before = CaptureVersion(stream);
+        PdfStream = PdfStreamCopy.Read(stream, cancellation);
+        if (string.IsNullOrEmpty(password) && before == CaptureVersion(stream))
+            SourceVersion = before;
+        try
+        {
+            cancellation.ThrowIfCancellationRequested();
+            PdfDocument = PdfDocument.Load(PdfStream, password);
+        }
+        catch
+        {
+            PdfStream.Dispose();
+            throw;
+        }
 
         // v6.1.3: an unlocked document must never be handed to a later preview:
         // that preview would show protected content without asking for the
         // password again.
         IsCacheable = string.IsNullOrEmpty(password);
+    }
+
+    internal (string Path, long Length, long Ticks)? SourceVersion { get; }
+
+    private static (string, long, long)? CaptureVersion(Stream stream)
+    {
+        if (stream is not FileStream file)
+            return null;
+        try
+        {
+            return (file.Name, file.Length, File.GetLastWriteTimeUtc(file.SafeFileHandle).Ticks);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            return null;
+        }
     }
 
     public PdfDocument PdfDocument { get; private set; }

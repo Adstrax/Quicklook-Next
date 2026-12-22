@@ -27,7 +27,7 @@ namespace QuickLook.Common.Plugin;
 /// <summary>
 /// A runtime object which allows interaction between this plugin and QuickLookNext.
 /// </summary>
-public class ContextObject : INotifyPropertyChanged
+public partial class ContextObject : INotifyPropertyChanged
 {
     private bool _canResize = true;
     private bool _fullWindowDragging;
@@ -134,10 +134,9 @@ public class ContextObject : INotifyPropertyChanged
         }
     }
 
-    /// <summary>
-    /// Set the exact size you want.
-    /// </summary>
-    public Size PreferredSize { get; set; } = new Size { Width = 800, Height = 600 };
+    /// <summary>Allows the host minimum to shrink to the preview's preferred dimensions.</summary>
+    public bool FitMinimumWindowToContent { get; set; }
+    public bool CenterPreviewOnMonitor { get; set; }
 
     /// <summary>
     /// Set whether user are allowed to resize the viewer window.
@@ -262,140 +261,14 @@ public class ContextObject : INotifyPropertyChanged
 
     public event PropertyChangedEventHandler PropertyChanged;
 
-    /// <summary>
-    /// v5.0.10: usable area (in DIP) of the monitor the preview window is going
-    /// to be shown on. The host sets this before calling <c>IViewer.Prepare</c>
-    /// so that <see cref="SetPreferredSizeFit"/> measures against the same
-    /// screen the window is placed on afterwards; plugins should not set it
-    /// themselves. When it is empty (a plugin used outside the viewer window,
-    /// or an old host) the current desktop is used, as before.
-    /// </summary>
-    public Size HostDesktopSize { get; set; }
-
-    /// <summary>
-    /// Set the size of viewer window, scale or shrink to fit (to screen resolution).
-    /// The window can take maximum (maxRatio*resolution) space.
-    /// </summary>
-    /// <param name="size">The desired size.</param>
-    /// <param name="maxRatio">The maximum percent (over screen resolution) it can take.</param>
-    public double SetPreferredSizeFit(Size size, double maxRatio)
-    {
-        // v5.0.10 (QL-Win/QuickLook#827): measure against the monitor the host
-        // is about to place the window on. Asking the monitor of the foreground
-        // window here - while the window itself was centred on another one -
-        // was what let a large landscape image be sized for one screen and
-        // shown on another, ending up several monitors wide.
-        var desktop = HostDesktopSize;
-        if (desktop.Width <= 0d || desktop.Height <= 0d)
-            desktop = WindowHelper.GetCurrentDesktopSize();
-
-        var ratio = PreviewWindowSizing.FitRatio(size, desktop, maxRatio);
-
-        // v5.2.0: remember what the plugin asked for, so the host can ask the same question
-        // again when the window lands on another screen (see RefitToHostDesktop).
-        _fitContent = size;
-        _fitRatio = maxRatio;
-        _fitMode = PreferredSizeFitMode.Contain;
-
-        PreferredSize = new Size { Width = size.Width * ratio, Height = size.Height * ratio };
-
-        return ratio;
-    }
-
-    /// <summary>
-    /// Sizes an image whose long axis should remain scrollable. The normal fit helper keeps
-    /// shrinking both axes until the entire image fits; for a long screenshot or document that
-    /// makes the image unreadably narrow.
-    /// </summary>
-    public void SetPreferredLongImageSizeFit(Size size, double maxRatio)
-    {
-        var desktop = HostDesktopSize;
-        if (desktop.Width <= 0d || desktop.Height <= 0d)
-            desktop = WindowHelper.GetCurrentDesktopSize();
-
-        _fitContent = size;
-        _fitRatio = maxRatio;
-        _fitMode = PreferredSizeFitMode.LongImage;
-        PreferredSize = PreviewWindowSizing.FitLongImageWithin(size, desktop, maxRatio);
-    }
-
-    private Size _fitContent;
-    private double _fitRatio;
-    private PreferredSizeFitMode _fitMode;
-
-    private enum PreferredSizeFitMode
-    {
-        None,
-        Contain,
-        LongImage,
-    }
-
-    /// <summary>
-    /// v5.2.0: re-runs the last <see cref="SetPreferredSizeFit"/> against the current
-    /// <see cref="HostDesktopSize"/> - the "make the content fit" question of the plugin, asked
-    /// again for the screen the window is on now. Used when the window is dragged to another
-    /// monitor or when the display scaling changes, where the old answer no longer fits.
-    /// <para>
-    /// Returns false when the plugin did not use the fit helper at all (it set a fixed
-    /// <see cref="PreferredSize"/>, e.g. the info panel); the host then only clamps the window.
-    /// </para>
-    /// </summary>
-    public bool RefitToHostDesktop()
-    {
-        if (_fitContent.Width <= 0d || _fitContent.Height <= 0d ||
-            HostDesktopSize.Width <= 0d || HostDesktopSize.Height <= 0d)
-            return false;
-
-        var before = PreferredSize;
-        if (_fitMode == PreferredSizeFitMode.LongImage)
-            SetPreferredLongImageSizeFit(_fitContent, _fitRatio);
-        else
-            SetPreferredSizeFit(_fitContent, _fitRatio);
-
-        return PreferredSize != before;
-    }
-
-    /// <summary>
-    /// v3.31.0: raised when a plugin asks the host to re-apply
-    /// <see cref="PreferredSize"/> to the preview window right away (see
-    /// <see cref="ApplyPreferredSizeNow"/>). The viewer window subscribes to it;
-    /// plugins only call the method, so they no longer have to reach into the
-    /// host window through reflection.
-    /// </summary>
-    public event Action<Size> ResizeRequested;
-
-    /// <summary>
-    /// v3.31.0: asks the host to resize and recentre the preview window to the
-    /// current <see cref="PreferredSize"/> immediately - used after a plugin has
-    /// measured its content (e.g. the first page of a PDF) and the window has to
-    /// follow before that content is shown.
-    /// <para>
-    /// Returns false when no host is listening (for example in plugin unit tests,
-    /// or when the context is used outside the viewer window); a plugin should
-    /// then simply continue without a resize.
-    /// </para>
-    /// </summary>
-    public bool ApplyPreferredSizeNow()
-    {
-        var handler = ResizeRequested;
-        if (handler == null)
-            return false;
-
-        handler(PreferredSize);
-
-        return true;
-    }
-
     public void Reset()
     {
         Title = string.Empty;
         // set to False to prevent showing loading icon
         IsBusy = false;
         PreferredSize = new Size();
-        // v5.2.0: the next preview asks for its own size - never re-fit the previous plugin's.
-        _fitContent = new Size();
-        _fitRatio = 0d;
-        _fitMode = PreferredSizeFitMode.None;
+        FitMinimumWindowToContent = false;
+        CenterPreviewOnMonitor = false;
         CanResize = true;
         FullWindowDragging = false;
 

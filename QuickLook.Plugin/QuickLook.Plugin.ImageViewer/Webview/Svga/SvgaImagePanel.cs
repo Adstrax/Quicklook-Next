@@ -34,7 +34,9 @@ public class SvgaImagePanel(IWebMetaProvider metaWeb) : SvgImagePanel()
 
         ObjectForScripting ??= new ScriptHandler(path, _metaWeb);
 
-        _homePage = _resources["/svga2html.html"];
+        _homePage = SvgaDetector.Detect(path) == SvgaVersion.V1
+            ? _resources["/svga2html_v1.html"]
+            : _resources["/svga2html.html"];
         NavigateToHomePage();
     }
 }

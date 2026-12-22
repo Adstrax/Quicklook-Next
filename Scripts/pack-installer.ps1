@@ -22,7 +22,7 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
 
 $match = [regex]::Match(
     $Version,
-    '^(?<numeric>\d+\.\d+\.\d+)(?:-(?<suffix>[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*))?$')
+    '^(?<numeric>\d+\.\d+\.\d+)(?:-(?<suffix>[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$')
 if (-not $match.Success) {
     throw "invalid installer version: $Version"
 }

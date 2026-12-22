@@ -16,6 +16,7 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 using System;
+using System.IO;
 using Match = QuickLookNext.NativeMethods.QuickLookNext;
 
 namespace QuickLook.Tests;
@@ -29,6 +30,32 @@ namespace QuickLook.Tests;
 internal class ItemNameMatchTests
 {
     private const string LongName = "2026-10-12-产品评审会议纪要-最终版-含附件清单-修订记录-v3.docx";
+
+    private sealed class ProbeRequest : Match.ShellRequest
+    {
+        internal bool Ran;
+        public override void Run() => Ran = true;
+    }
+
+    public void SlowExplorerDoesNotAccumulateOrReplayAbandonedWork()
+    {
+        using var queue = new System.Collections.Concurrent.BlockingCollection<Match.ShellRequest>(1);
+        var first = new ProbeRequest();
+        Assert.False(first.SubmitTo(queue, 0), "stalled request times out");
+        Assert.True(first.Expired, "timeout retires request");
+        Assert.False(new ProbeRequest().SubmitTo(queue, 0), "full queue rejects new work");
+        queue.Take().Complete();
+        Assert.False(first.Ran, "expired request cannot move Explorer selection");
+        Assert.Equal(0, queue.Count, "no backlog");
+    }
+
+    public void SideButtonsRequireTheSameFileInTheSameFolder()
+    {
+        Assert.True(Match.SameSelectionPath(@"C:\Docs\A.jpg", @"c:\docs\a.JPG"), "case insensitive");
+        Assert.False(Match.SameSelectionPath(@"C:\Docs\A.jpg", @"D:\Docs\A.jpg"), "different folder");
+        Assert.False(Match.SameSelectionPath(@"C:\Docs\A.jpg", @"C:\Docs\A.png"), "hidden extension");
+        Assert.False(Match.SameSelectionPath("", ""), "unresolved item");
+    }
 
     public void TheFileNameItselfIsAnExactMatch()
     {
@@ -124,8 +151,96 @@ internal class ItemNameMatchTests
         Assert.Equal(0, Match.FindItemIndex(items, "2024论文-V2.docx"), "the full name picks the DOCX");
     }
 
+    public void AFolderAndAZipWithTheSameVisibleNameAreNotGuessed()
+    {
+        // The folder is an exact name match while Explorer hides ".zip" from the archive. Returning the
+        // exact folder immediately would skip position resolution and preview the folder for both icons.
+        string[] items = ["附件1-4", "附件1-4.zip"];
+
+        Assert.Equal(-1, Match.FindItemIndex(items, "附件1-4"),
+            "the pressed position must distinguish the folder from the ZIP");
+        Assert.Equal(1, Match.FindItemIndex(items, "附件1-4.zip"), "shown extensions still identify the ZIP");
+    }
+
+    public void DetailsRowsWithHiddenExtensionsCanResolveSameNameFiles()
+    {
+        string[] items = ["paper.v2.docx", "paper.v2.pdf", "unrelated.txt"];
+        const string row = "paper.v2   2026-12-07   PDF Document";
+
+        Assert.Equal(-1, Match.FindItemIndex(items, row), "both files share the row label");
+        Assert.Equal(1, Match.PickAccessibilityCandidate(items, row, 1), "the pressed PDF row is accepted");
+        Assert.Equal(-1, Match.PickAccessibilityCandidate(items, row, 2), "an unrelated row is rejected");
+        Assert.Equal(1, Match.FindItemIndex(items, "paper.v2.pdf   2026-12-07   PDF Document"),
+            "the visible extension identifies the PDF");
+        Assert.Equal(Match.ItemNameMatch.None, Match.MatchItemName("paper.v2.docx", "paper.v2 notes.pdf"),
+            "a space inside another filename does not start a details row");
+    }
+
+    public void AccessibilityIndexResolvesTheZipWhenShellPositionsAreUnavailable()
+    {
+        string[] items = ["其他文件", "附件1-4", "另一个文件", "附件1-4.zip"];
+
+        Assert.Equal(3, Match.PickAccessibilityCandidate(items, "附件1-4", 3),
+            "Explorer's selected accessibility item identifies the ZIP");
+        Assert.Equal(-1, Match.PickAccessibilityCandidate(items, "附件1-4", 0),
+            "an unrelated accessibility item is not accepted");
+    }
+
     public void AnEmptyFolderFindsNothing()
     {
         Assert.Equal(-1, Match.FindItemIndex(Array.Empty<string>(), "photo.jpg"), "no items");
+    }
+
+    public void LocalHitRequiresOneMatchingFileAndTheCorrectViewItem()
+    {
+        var folder = Directory.CreateTempSubdirectory("ql-hit-");
+        try
+        {
+            if (new DriveInfo(folder.Root.FullName).DriveType != DriveType.Fixed)
+                return;
+
+            var path = folder.FullName;
+            File.WriteAllText(Path.Combine(path, "report.v2.txt"), "text");
+            Assert.True(Match.IsUniqueLocalHit(path, "report.v2.txt", "report.v2"), "unique hidden extension");
+            Assert.True(!Match.IsUniqueLocalHit(path, "report.v2.md", "report.v2"), "stale view index");
+            File.WriteAllText(Path.Combine(path, "report.v2.md"), "markdown");
+            Assert.True(!Match.IsUniqueLocalHit(path, "report.v2.txt", "report.v2"), "ambiguous hidden extension");
+            Assert.True(Match.IsUniqueLocalHit(path, "report.v2.txt", "report.v2.txt"), "visible extension");
+            Assert.True(!Match.IsUniqueLocalHit(path, "report.v2.txt", "report.v…"), "truncated label");
+        }
+        finally
+        {
+            folder.Delete(recursive: true);
+        }
+    }
+
+    public void ThePressedPositionBeatsAnOrderDifferentAccessibilityIndex()
+    {
+        // Explorer reported the same visible name for both items. Its accessibility index
+        // happened to point at the folder, while the ZIP was the item actually under the
+        // pointer. The shell-view position must win so the middleware previews the ZIP.
+        (int Index, int X, int Y)[] positions =
+        [
+            (6, 1244, 753),
+            (10, 1979, 753),
+        ];
+
+        var picked = Match.PickCandidateNearestToPoint(
+            positions, 1980, 755, out var nearest, out var second);
+
+        Assert.Equal(10, picked, "the item under the pointer wins");
+        Assert.True(nearest < second, "its position is measurably closer than the other candidate");
+    }
+
+    public void TwoEquallyClosePositionsAreStillNotGuessed()
+    {
+        (int Index, int X, int Y)[] positions =
+        [
+            (1, 100, 100),
+            (2, 102, 100),
+        ];
+
+        Assert.Equal(-1, Match.PickCandidateNearestToPoint(
+            positions, 101, 100, out _, out _), "the margin is too small to choose safely");
     }
 }

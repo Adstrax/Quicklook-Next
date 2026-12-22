@@ -32,6 +32,14 @@ public sealed partial class Plugin
         string translationFile = Path.Combine(Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location), "Translations.config");
         string extension = Path.GetExtension(_currentPath).ToLower();
 
+        if (_ip is { } panel)
+            yield return new MoreMenuItem
+            {
+                Icon = FontSymbols.Info,
+                Header = TranslationHelper.Get("Image_Metadata", translationFile, failsafe: "Image information"),
+                Command = new RelayCommand(() => panel.ToggleMetadata()),
+            };
+
         var reopen = extension switch
         {
             // SVG IMAGE <=> XML TEXT

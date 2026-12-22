@@ -129,7 +129,7 @@ internal partial class TrayIconManager : IDisposable
         [
             new TrayMenuEntry
             {
-                Header = $"v{Application.ProductVersion}{(App.IsUWP ? " (UWP)" : string.Empty)}",
+                Header = $"V{Application.ProductVersion}{(App.IsUWP ? " (UWP)" : string.Empty)}",
                 IsEnabled = false,
                 IsBold = true,
             },

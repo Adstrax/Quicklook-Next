@@ -75,6 +75,63 @@ internal class ArchiveEntryExtractorTests : ITestFixture
         }
     }
 
+    public void ExtractsNamesContainingCharactersWindowsRejects()
+    {
+        var archivePath = CreateZip(
+            "unsafe-names.zip",
+            ("folder/bad:name?.txt", "safe preview"));
+
+        var extracted = ArchiveEntryExtractor.Extract(
+            archivePath,
+            @"folder\bad:name?.txt");
+
+        try
+        {
+            Assert.Equal("bad_name_.txt", Path.GetFileName(extracted.FilePath),
+                "temporary files use a Windows-safe name");
+            Assert.Equal("safe preview", File.ReadAllText(extracted.FilePath),
+                "the unusual archive path still selects the right entry");
+        }
+        finally
+        {
+            ArchiveEntryExtractor.TryDeleteDirectory(extracted.TemporaryDirectory);
+        }
+    }
+
+    public void ExtractsNestedArchiveForAnotherViewerPass()
+    {
+        var innerPath = CreateZip("inner.zip", ("inner.txt", "nested preview"));
+        var innerBytes = File.ReadAllBytes(innerPath);
+        var outerPath = Path.Combine(_testDirectory, "outer.zip");
+
+        using (var stream = new FileStream(
+                   outerPath,
+                   FileMode.CreateNew,
+                   FileAccess.ReadWrite,
+                   FileShare.None))
+        using (var archive = new ZipArchive(stream, ZipArchiveMode.Create))
+        {
+            var entry = archive.CreateEntry("packages/inner.zip");
+            using var output = entry.Open();
+            output.Write(innerBytes);
+        }
+
+        var extracted = ArchiveEntryExtractor.Extract(outerPath, "packages/inner.zip");
+
+        try
+        {
+            Assert.Equal(".zip", Path.GetExtension(extracted.FilePath),
+                "the nested archive keeps the extension used by plugin matching");
+            using var nested = ZipFile.OpenRead(extracted.FilePath);
+            using var reader = new StreamReader(nested.GetEntry("inner.txt")!.Open());
+            Assert.Equal("nested preview", reader.ReadToEnd(), "the nested archive remains readable");
+        }
+        finally
+        {
+            ArchiveEntryExtractor.TryDeleteDirectory(extracted.TemporaryDirectory);
+        }
+    }
+
     public void ReportsMissingEntry()
     {
         var archivePath = CreateZip("missing.zip", ("present.txt", "present"));
@@ -110,6 +167,64 @@ internal class ArchiveEntryExtractorTests : ITestFixture
         }
 
         Assert.True(failed, "files over the preview limit must not be extracted");
+    }
+
+    public void PreviewCacheReusesRecentEntries()
+    {
+        var archivePath = CreateZip("cached.zip", ("cached.txt", "cached"));
+        var extracted = ArchiveEntryExtractor.Extract(archivePath, "cached.txt");
+
+        using var cache = new ArchiveEntryPreviewCache();
+        Assert.True(
+            cache.TryAdd(archivePath, "cached.txt", 6, extracted),
+            "the extracted entry can be cached");
+        Assert.True(
+            cache.TryGet(archivePath, @"cached.txt", 6, out var cached),
+            "a recent entry is available without extracting again");
+        Assert.Equal(extracted.FilePath, cached.FilePath, "the cached path is reused");
+    }
+
+    public void PreviewCacheEvictsLeastRecentlyUsedEntries()
+    {
+        var archivePath = CreateZip(
+            "lru.zip",
+            ("first.txt", "first!"),
+            ("second.txt", "second"),
+            ("third.txt", "third!"));
+
+        var first = ArchiveEntryExtractor.Extract(archivePath, "first.txt");
+        var second = ArchiveEntryExtractor.Extract(archivePath, "second.txt");
+        var third = ArchiveEntryExtractor.Extract(archivePath, "third.txt");
+
+        using var cache = new ArchiveEntryPreviewCache(maxBytes: 12, maxEntries: 2);
+        cache.TryAdd(archivePath, "first.txt", 6, first);
+        cache.TryAdd(archivePath, "second.txt", 6, second);
+        Assert.True(
+            cache.TryGet(archivePath, "first.txt", 6, out _),
+            "the first entry is available");
+
+        cache.TryAdd(archivePath, "third.txt", 6, third);
+
+        Assert.True(
+            cache.TryGet(archivePath, "first.txt", 6, out _),
+            "the recently used entry survives eviction");
+        Assert.False(
+            cache.TryGet(archivePath, "second.txt", 6, out _),
+            "the least recently used entry is evicted");
+    }
+
+    public void DisposingPreviewCacheRemovesTemporaryFiles()
+    {
+        var archivePath = CreateZip("dispose.zip", ("dispose.txt", "dispose"));
+        var extracted = ArchiveEntryExtractor.Extract(archivePath, "dispose.txt");
+
+        var cache = new ArchiveEntryPreviewCache();
+        cache.TryAdd(archivePath, "dispose.txt", 7, extracted);
+        cache.Dispose();
+
+        Assert.False(
+            Directory.Exists(extracted.TemporaryDirectory),
+            "closing the archive preview removes cached temporary files");
     }
 
     private string CreateZip(string fileName, params (string Name, string Content)[] entries)

@@ -12,7 +12,6 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
-using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -33,15 +32,37 @@ namespace QuickLook.Plugin.OfficeViewer;
 internal static class OfficePanelCache
 {
     private const int MaxEntries = 8;
-    private const long MaxBytes = 96L * 1024 * 1024;
+    private const long MaxBytes = QuickLook.Common.Plugin.PreviewCaches.OfficeBytes;
+
+    static OfficePanelCache() => QuickLook.Common.Plugin.PreviewCaches.IdleTrim += Clear;
     private const long MaxSingleBytes = 48L * 1024 * 1024;
 
     private static readonly BoundedFileCache<OfficePanelContent> Cache =
         new(MaxEntries, MaxBytes, EstimateSize, MaxSingleBytes, OnEvicted);
 
     private static readonly object PendingSync = new();
-    private static readonly Dictionary<string, TaskCompletionSource<OfficePanelContent>> Pending =
+    private static readonly Dictionary<string, PendingBuild> Pending =
         new(StringComparer.OrdinalIgnoreCase);
+
+    private sealed class PendingBuild
+    {
+        internal readonly TaskCompletionSource<OfficePanelContent> Completion =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal readonly CancellationTokenSource Stop = new();
+        internal int Consumers;
+        internal int Readers;
+        internal string SharedFolder;
+
+        internal void ReleaseReader()
+        {
+            lock (PendingSync)
+            {
+                if (--Readers != 0)
+                    return;
+            }
+            OfficeImageStore.Cleanup(SharedFolder);
+        }
+    }
 
     private static int _waiting;
 
@@ -63,6 +84,16 @@ internal static class OfficePanelCache
         string path,
         Func<string, OfficePanelContent> build)
     {
+        ArgumentNullException.ThrowIfNull(build);
+        return Get(path, (folder, _) => build(folder), CancellationToken.None);
+    }
+
+    internal static OfficePanelContent Get(
+        string path,
+        Func<string, CancellationToken, OfficePanelContent> build,
+        CancellationToken cancellation)
+    {
+        cancellation.ThrowIfCancellationRequested();
         if (string.IsNullOrEmpty(path))
             throw new ArgumentNullException(nameof(path));
         if (build is null)
@@ -75,15 +106,15 @@ internal static class OfficePanelCache
         }
         catch
         {
-            return BuildUncached(path, build);
+            return BuildUncached(path, folder => build(folder, cancellation));
         }
 
         if (!FileCacheStamp.TryCapture(fullPath, out var stamp))
-            return BuildUncached(fullPath, build);
+            return BuildUncached(fullPath, folder => build(folder, cancellation));
 
         if (Cache.TryGet(fullPath, stamp, out var cached))
         {
-            var copy = CopyForPanel(cached);
+            var copy = CopyForPanel(cached, cancellation);
             if (copy is not null)
                 return copy;
 
@@ -92,37 +123,52 @@ internal static class OfficePanelCache
 
         var pendingKey =
             $"{fullPath}\n{stamp.Length}\n{stamp.LastWriteTimeUtcTicks}";
-        TaskCompletionSource<OfficePanelContent> completion;
+        PendingBuild pending;
         var leader = false;
 
         lock (PendingSync)
         {
-            if (!Pending.TryGetValue(pendingKey, out completion))
+            if (!Pending.TryGetValue(pendingKey, out pending))
             {
-                completion = new TaskCompletionSource<OfficePanelContent>(
-                    TaskCreationOptions.RunContinuationsAsynchronously);
-                Pending[pendingKey] = completion;
+                pending = new PendingBuild();
+                Pending[pendingKey] = pending;
                 leader = true;
             }
+            pending.Consumers++;
+            if (!leader)
+                pending.Readers++;
         }
+
+        var completion = pending.Completion;
+        // Leaving one panel must not cancel another panel's copy of this document.
+        using var registration = cancellation.Register(() =>
+        {
+            lock (PendingSync)
+            {
+                if (--pending.Consumers != 0 || completion.Task.IsCompleted)
+                    return;
+                if (Pending.GetValueOrDefault(pendingKey) == pending)
+                    Pending.Remove(pendingKey);
+                pending.Stop.Cancel();
+            }
+        });
 
         if (!leader)
         {
             Interlocked.Increment(ref _waiting);
             try
             {
-                var shared = completion.Task.GetAwaiter().GetResult();
+                var shared = completion.Task.WaitAsync(cancellation).GetAwaiter().GetResult();
+                cancellation.ThrowIfCancellationRequested();
                 if (shared is null)
                     return null;
 
-                // The leader keeps the folder it parsed into. Joining callers
-                // must not hand the same directory to a second panel: the first
-                // panel to close would delete the other panel's pictures.
-                return CopyForPanel(shared) ?? BuildUncached(fullPath, build);
+                return CopyForPanel(shared, cancellation) ?? BuildUncached(fullPath, folder => build(folder, cancellation));
             }
             finally
             {
                 Interlocked.Decrement(ref _waiting);
+                pending.ReleaseReader();
             }
         }
 
@@ -132,7 +178,9 @@ internal static class OfficePanelCache
             OfficePanelContent content;
             try
             {
-                content = build(folder);
+                pending.Stop.Token.ThrowIfCancellationRequested();
+                content = build(folder, pending.Stop.Token);
+                pending.Stop.Token.ThrowIfCancellationRequested();
             }
             catch
             {
@@ -147,9 +195,39 @@ internal static class OfficePanelCache
                 return null;
             }
 
-            Publish(fullPath, stamp, content);
+            Publish(fullPath, stamp, content, pending.Stop.Token);
+            // Close admission before handing the result to a panel. Readers keep
+            // the original until they finish copying, even if the leader closes.
+            bool shared;
+            lock (PendingSync)
+            {
+                if (Pending.GetValueOrDefault(pendingKey) == pending)
+                    Pending.Remove(pendingKey);
+                shared = pending.Readers > 0;
+                if (shared)
+                {
+                    pending.Readers++;
+                    pending.SharedFolder = folder;
+                }
+            }
             completion.TrySetResult(content);
-            return content;
+            if (!shared)
+                return content;
+
+            try
+            {
+                cancellation.ThrowIfCancellationRequested();
+                return CopyForPanel(content, cancellation) ?? BuildUncached(fullPath, folder => build(folder, cancellation));
+            }
+            finally
+            {
+                pending.ReleaseReader();
+            }
+        }
+        catch (OperationCanceledException) when (pending.Stop.IsCancellationRequested)
+        {
+            completion.TrySetCanceled(cancellation);
+            throw new OperationCanceledException(cancellation);
         }
         catch (Exception e)
         {
@@ -159,20 +237,27 @@ internal static class OfficePanelCache
         finally
         {
             lock (PendingSync)
-                Pending.Remove(pendingKey);
+            {
+                if (Pending.GetValueOrDefault(pendingKey) == pending)
+                    Pending.Remove(pendingKey);
+                pending.Stop.Dispose();
+            }
         }
     }
 
-    private static OfficePanelContent CopyForPanel(OfficePanelContent content)
+    private static OfficePanelContent CopyForPanel(OfficePanelContent content, CancellationToken cancellation)
     {
+        cancellation.ThrowIfCancellationRequested();
         if (content is null || string.IsNullOrEmpty(content.ImageFolder))
             return content;
 
         var folder = OfficeImageStore.CreateFolder();
-        if (OfficeImageStore.TryCloneFiles(content.ImageFolder, folder))
+        if (OfficeImageStore.TryCloneFiles(content.ImageFolder, folder, cancellation) &&
+            !cancellation.IsCancellationRequested)
             return content.WithImageFolder(folder);
 
         OfficeImageStore.Cleanup(folder);
+        cancellation.ThrowIfCancellationRequested();
         return null;
     }
 
@@ -202,9 +287,16 @@ internal static class OfficePanelCache
     private static void Publish(
         string path,
         FileCacheStamp stamp,
-        OfficePanelContent content)
+        OfficePanelContent content,
+        CancellationToken cancellation)
     {
-        if (!RetainAcrossPreviews)
+        if (!RetainAcrossPreviews || cancellation.IsCancellationRequested ||
+            QuickLook.Common.Plugin.PreviewCaches.IsUnderPressure)
+            return;
+
+        // A failed parse is useful only to the panel that requested it. Caching
+        // it would prevent a repaired fallback or a later retry from running.
+        if (content.RenderError is not null)
             return;
 
         // Do not cache a file that changed while it was being parsed.
@@ -214,10 +306,15 @@ internal static class OfficePanelCache
         string cacheFolder = null;
         OfficePanelContent cached;
 
+        // Avoid creating a second picture tree for an entry that cannot fit.
+        long textBytes = EstimateTextBytes(content);
+        if (textBytes > MaxSingleBytes)
+            return;
+
         if (HasFiles(content.ImageFolder))
         {
             cacheFolder = OfficeImageStore.CreateCacheFolder();
-            if (!OfficeImageStore.TryCloneFiles(content.ImageFolder, cacheFolder))
+            if (!OfficeImageStore.TryCloneFiles(content.ImageFolder, cacheFolder, cancellation, MaxSingleBytes - textBytes))
             {
                 OfficeImageStore.Cleanup(cacheFolder);
                 return;
@@ -251,19 +348,22 @@ internal static class OfficePanelCache
         }
     }
 
-    private static long EstimateSize(OfficePanelContent content)
+    // The retained strings are UTF-16. Counting code units avoids encoding
+    // multi-megabyte HTML just to decide whether the cache can hold it.
+    internal static long EstimateTextBytes(OfficePanelContent content)
     {
-        if (content is null)
-            return 0;
-
-        long bytes = Encoding.UTF8.GetByteCount(content.Html ?? string.Empty);
-
+        long chars = content.Html?.Length ?? 0;
         foreach (var entry in content.Navigation ?? [])
         {
-            bytes += Encoding.UTF8.GetByteCount(entry.Label ?? string.Empty);
-            bytes += Encoding.UTF8.GetByteCount(entry.Target ?? string.Empty);
+            chars += entry.Label?.Length ?? 0;
+            chars += entry.Target?.Length ?? 0;
         }
+        return chars * sizeof(char);
+    }
 
+    private static long EstimateSize(OfficePanelContent content)
+    {
+        long bytes = EstimateTextBytes(content);
         if (!string.IsNullOrEmpty(content.ImageFolder))
         {
             try
@@ -284,17 +384,15 @@ internal static class OfficePanelCache
         => OfficeImageStore.Cleanup(content?.ImageFolder);
 
     /// <summary>Drops every parsed panel and releases its picture folder.</summary>
-    internal static void Clear()
-    {
-        Cache.Clear();
-        lock (PendingSync)
-            Pending.Clear();
-        Interlocked.Exchange(ref _waiting, 0);
-    }
+    // A trim must never orphan in-flight builds or reset live reader counts.
+    internal static void Clear() => Cache.Clear();
 
     internal static void ResetForTests()
     {
         RetainAcrossPreviews = true;
         Clear();
+        lock (PendingSync)
+            Pending.Clear();
+        Interlocked.Exchange(ref _waiting, 0);
     }
 }

@@ -335,8 +335,12 @@ internal class PreviewMouseHook : IDisposable
                 return;
             }
 
-            if (!NativeMethods.QuickLookNext.TryGetItemPathAt(x, y, landedOn, out var path, out var report))
+            if (!NativeMethods.QuickLookNext.TryGetItemPathAt(x, y, landedOn, out var path, out var report, out var unavailable))
             {
+                // Never inject a late click into a different window.
+                if (unavailable || User32.WindowFromPoint(new User32.POINT(x, y)) != landedOn)
+                    return;
+
                 // Not a file of the folder being viewed - the navigation pane, a toolbar, or the empty
                 // space of the list. Explorer has to get the press, so it is sent back as real input
                 // (its own middle click opens a folder in a new tab, for instance).

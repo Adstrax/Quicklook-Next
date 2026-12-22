@@ -52,14 +52,15 @@ public partial class PdfViewerControl : UserControl, INotifyPropertyChanged, IDi
     // The source path is what lets a reopened PDF reuse them; a document loaded
     // from a stream has no stable identity, so it simply never hits the cache.
     private readonly PdfPageBitmapCache _pageCache = PdfPageBitmapCache.Shared;
-    private string _sourcePath;
+    private (string Path, long Length, long Ticks)? _sourceVersion;
 
     // v6.1.3: once a page has settled, the next one is rendered ahead of time.
     // The delay is what keeps a burst of page flips from queueing a render for
     // every page the user passed through.
     private const int PrefetchDelayMilliseconds = 250;
     private int _documentGeneration;
-    private int _prefetchGeneration;
+    private readonly DispatcherTimer _prefetchTimer;
+    private (int Page, double Factor, double Scale) _prefetchTarget;
 
     // v6.1.3: thumbnail work is demand-driven. The strip reports its visible
     // range, the scheduler cancels pages left behind by a fast scroll, and a
@@ -106,6 +107,7 @@ public partial class PdfViewerControl : UserControl, INotifyPropertyChanged, IDi
     // above the fit size means those last few pixels are a downscale instead of a
     // visibly soft page followed by a sharper repaint.
     private const double FirstPageOverscan = 1.25d;
+    private bool _initialPageFitPending;
 
     public PdfViewerControl()
     {
@@ -116,6 +118,12 @@ public partial class PdfViewerControl : UserControl, INotifyPropertyChanged, IDi
 
         listThumbnails.SelectionChanged += UpdatePageViewWhenSelectionChanged;
         listThumbnails.Loaded += OnThumbnailListLoaded;
+
+        _prefetchTimer = new DispatcherTimer(DispatcherPriority.Background, Dispatcher)
+        {
+            Interval = TimeSpan.FromMilliseconds(PrefetchDelayMilliseconds),
+        };
+        _prefetchTimer.Tick += OnPrefetchTimerTick;
 
         _thumbnailDemandTimer = new DispatcherTimer(
             DispatcherPriority.Background,
@@ -136,6 +144,7 @@ public partial class PdfViewerControl : UserControl, INotifyPropertyChanged, IDi
         pagePanel.ZoomChanged += ReRenderCurrentPageDelayed;
         pagePanel.ImageScrolled += NavigatePage;
         pagePanel.ViewChanged += OnPageViewChanged;
+        SizeChanged += OnViewerSizeChanged;
     }
 
     public IReadOnlyList<int> PageThumbnails { get; private set; } = PdfPageIndexList.Empty;
@@ -157,6 +166,19 @@ public partial class PdfViewerControl : UserControl, INotifyPropertyChanged, IDi
 
     public PdfDocumentWrapper PdfDocumentWrapper { get; private set; }
 
+    // Retire queued work while the host still displays the last completed page.
+    internal void Quiesce()
+    {
+        _pdfLoaded = false;
+        _awaitingFirstPage = false;
+        ++_documentGeneration;
+        ++_renderVersion;
+        _prefetchTimer.Stop();
+        _sharpTileTimer.Stop();
+        ReleaseThumbnailRequests();
+        ReleasePageRenders();
+    }
+
     public void Dispose()
     {
         GC.SuppressFinalize(this);
@@ -166,9 +188,11 @@ public partial class PdfViewerControl : UserControl, INotifyPropertyChanged, IDi
             pagePanel.ZoomChanged -= ReRenderCurrentPageDelayed;
             pagePanel.ImageScrolled -= NavigatePage;
             pagePanel.ViewChanged -= OnPageViewChanged;
+            SizeChanged -= OnViewerSizeChanged;
         }
 
         _sharpTileTimer.Stop();
+        _prefetchTimer.Tick -= OnPrefetchTimerTick;
         _sharpTileTimer.Tick -= OnSharpTileTimerTick;
         _tileCache.Clear();
         HideSharpTile();
@@ -178,9 +202,9 @@ public partial class PdfViewerControl : UserControl, INotifyPropertyChanged, IDi
         _awaitingFirstPage = false;
         _renderedPage = -1;
         _renderedFactor = double.NaN;
-        _sourcePath = null;
+        _sourceVersion = null;
         ++_documentGeneration;
-        ++_prefetchGeneration;
+        _prefetchTimer.Stop();
         ++_renderVersion;
 
         listThumbnails.Loaded -= OnThumbnailListLoaded;
@@ -212,12 +236,12 @@ public partial class PdfViewerControl : UserControl, INotifyPropertyChanged, IDi
         _awaitingFirstPage = false;
         _renderedPage = -1;
         _renderedFactor = double.NaN;
-        _sourcePath = null;
+        _sourceVersion = null;
         _lastTilePage = -1;
         _lastTileVisible = Rect.Empty;
 
         ++_documentGeneration;
-        ++_prefetchGeneration;
+        _prefetchTimer.Stop();
         ++_renderVersion;
 
         ReleaseThumbnailRequests();
@@ -344,11 +368,11 @@ public partial class PdfViewerControl : UserControl, INotifyPropertyChanged, IDi
         }
 
         var scale = PdfPageExtension.DisplayScaleFactor();
-        if (TryShowCachedPage(page, targetFactor, scale, pos, restoreScroll, fitOnComplete))
+        if (TryShowCachedPage(page, targetFactor, factor, scale, pos, restoreScroll, fitOnComplete))
             return;
 
         var version = ++_renderVersion;
-        ++_prefetchGeneration;
+        _prefetchTimer.Stop();
         var renderFactor = targetFactor;
         var thumbnailRequests = _thumbnailRequests;
         thumbnailRequests?.Pause();
@@ -438,6 +462,7 @@ public partial class PdfViewerControl : UserControl, INotifyPropertyChanged, IDi
     private bool TryShowCachedPage(
         int page,
         double factor,
+        double viewFactor,
         double scale,
         Point pos,
         bool restoreScroll,
@@ -447,6 +472,8 @@ public partial class PdfViewerControl : UserControl, INotifyPropertyChanged, IDi
             return false;
 
         var image = _pageCache.Find(filePath, length, ticks, page, factor, scale, out var usedFactor);
+        if (image is null && LowMemoryMode && page == 0)
+            image = PdfPageBitmapCache.LastCover.Find(filePath, length, ticks, page, factor, scale, out usedFactor);
         if (image is null)
             return false;
 
@@ -457,7 +484,7 @@ public partial class PdfViewerControl : UserControl, INotifyPropertyChanged, IDi
         // v6.1.5: a cached page can be sharper than the current view. Neighbours
         // only need the zoom the user is actually looking at; rendering them at
         // the sharper factor would spend memory the next page never shows.
-        ApplyRenderedPage(page, usedFactor, image, pos, restoreScroll, fitOnComplete, factor);
+        ApplyRenderedPage(page, usedFactor, image, pos, restoreScroll, fitOnComplete, viewFactor);
         return true;
     }
 
@@ -502,6 +529,7 @@ public partial class PdfViewerControl : UserControl, INotifyPropertyChanged, IDi
         if (fitOnComplete)
         {
             pagePanel.DoZoomToFit();
+            ScheduleInitialPageFit();
         }
         else
         {
@@ -525,6 +553,8 @@ public partial class PdfViewerControl : UserControl, INotifyPropertyChanged, IDi
             return;
 
         _pageCache.Add(filePath, length, ticks, page, factor, scale, image);
+        if (LowMemoryMode && page == 0)
+            PdfPageBitmapCache.LastCover.Add(filePath, length, ticks, page, factor, scale, image);
     }
 
     private void OnPageViewChanged(object sender, EventArgs e)
@@ -791,14 +821,24 @@ public partial class PdfViewerControl : UserControl, INotifyPropertyChanged, IDi
     /// </summary>
     private void SchedulePrefetch(int page, double factor, double scale)
     {
+        _prefetchTimer.Stop();
         if (LowMemoryMode || !_pdfLoaded || factor <= 0d ||
             double.IsNaN(factor) || TotalPages < 2 ||
             page < 0 || page >= TotalPages)
             return;
 
+        _prefetchTarget = (page, factor, scale);
+        _prefetchTimer.Start();
+    }
+
+    private void OnPrefetchTimerTick(object sender, EventArgs args)
+    {
+        _prefetchTimer.Stop();
+        var (page, factor, scale) = _prefetchTarget;
         var document = PdfDocumentWrapper;
         var pageRenders = _pageRenders;
-        if (document is null || pageRenders is null)
+        if (LowMemoryMode || !_pdfLoaded || document is null || pageRenders is null ||
+            page != CurrentPage || page != _renderedPage)
             return;
 
         // v6.1.8: past the pixel cap a neighbour would be both huge and soft.
@@ -809,8 +849,6 @@ public partial class PdfViewerControl : UserControl, INotifyPropertyChanged, IDi
             if (PdfPageRenderLimit.Ratio(
                     new Size(size.Width, size.Height), factor, scale, 1d) < 0.999d)
             {
-                // Retire a prefetch queued for the previous zoom level too.
-                ++_prefetchGeneration;
                 return;
             }
         }
@@ -820,46 +858,24 @@ public partial class PdfViewerControl : UserControl, INotifyPropertyChanged, IDi
             return;
         }
 
-        var generation = ++_prefetchGeneration;
-        var documentGeneration = _documentGeneration;
-
-        Task.Run(async () =>
-        {
-            await Task.Delay(PrefetchDelayMilliseconds).ConfigureAwait(false);
-
-            if (!IsPrefetchWanted(generation, documentGeneration))
-                return;
-
-            _ = Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
-            {
-                if (!IsPrefetchWanted(generation, documentGeneration))
-                    return;
-
-                pageRenders.CancelPrefetch();
-                QueuePagePrefetch(page + 1, factor, scale, document, documentGeneration);
-                QueuePagePrefetch(page - 1, factor, scale, document, documentGeneration);
-            }));
-        });
-    }
-
-    private void QueuePagePrefetch(
-        int page,
-        double factor,
-        double scale,
-        PdfDocumentWrapper document,
-        int documentGeneration)
-    {
-        var pageRenders = _pageRenders;
-        if (LowMemoryMode || !_pdfLoaded || pageRenders is null ||
-            _documentGeneration != documentGeneration ||
-            !ReferenceEquals(document, PdfDocumentWrapper) ||
-            page < 0 || page >= TotalPages)
-            return;
-
+        // Both neighbours belong to the same file snapshot.
         if (!TryReadSourceStamp(out var filePath, out var length, out var ticks))
             return;
 
-        if (_pageCache.Find(filePath, length, ticks, page, factor, scale, out _) is not null)
+        pageRenders.CancelPrefetch();
+        QueuePagePrefetch(page + 1, factor, scale, document, filePath, length, ticks);
+        QueuePagePrefetch(page - 1, factor, scale, document, filePath, length, ticks);
+    }
+
+    private void QueuePagePrefetch(
+        int page, double factor, double scale, PdfDocumentWrapper document,
+        string filePath, long length, long ticks)
+    {
+        var pageRenders = _pageRenders;
+        if (page < 0 || page >= TotalPages)
+            return;
+
+        if (_pageCache.Find(filePath, length, ticks, page, factor, scale, out _, touch: false) is not null)
             return;
 
         try
@@ -903,21 +919,6 @@ public partial class PdfViewerControl : UserControl, INotifyPropertyChanged, IDi
         }, PdfPageRenderPriority.Prefetch);
     }
 
-    private bool IsPrefetchWanted(int generation, int documentGeneration)
-    {
-        if (!Dispatcher.CheckAccess())
-        {
-            return Dispatcher.Invoke<bool>(() =>
-                _pdfLoaded &&
-                _documentGeneration == documentGeneration &&
-                _prefetchGeneration == generation);
-        }
-
-        return _pdfLoaded &&
-               _documentGeneration == documentGeneration &&
-               _prefetchGeneration == generation;
-    }
-
     /// <summary>
     /// The cache identity is the path plus the file version, exactly like the Office cache: a
     /// replaced or edited PDF never serves pages rendered from its old bytes, and two unrelated
@@ -925,29 +926,8 @@ public partial class PdfViewerControl : UserControl, INotifyPropertyChanged, IDi
     /// </summary>
     private bool TryReadSourceStamp(out string filePath, out long length, out long ticks)
     {
-        filePath = string.Empty;
-        length = 0;
-        ticks = 0;
-
-        if (string.IsNullOrEmpty(_sourcePath))
-            return false;
-
-        try
-        {
-            var info = new FileInfo(_sourcePath);
-            if (!info.Exists)
-                return false;
-
-            filePath = info.FullName;
-            length = info.Length;
-            ticks = info.LastWriteTimeUtc.Ticks;
-            return true;
-        }
-        catch (Exception e)
-        {
-            Debug.WriteLine(e.Message);
-            return false;
-        }
+        (filePath, length, ticks) = _sourceVersion.GetValueOrDefault();
+        return _sourceVersion.HasValue;
     }
 
     private bool RenderFactorIsAlreadySufficient(int page, double factor)
@@ -966,6 +946,45 @@ public partial class PdfViewerControl : UserControl, INotifyPropertyChanged, IDi
     {
         var size = PdfDocumentWrapper.PdfDocument.PageSizes[page];
         return pagePanel.GetZoomToFitFactor(new Size(size.Width, size.Height));
+    }
+
+    private void OnViewerSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (_initialPageFitPending)
+            ScheduleInitialPageFit();
+    }
+
+    private void ScheduleInitialPageFit()
+    {
+        if (!_pdfLoaded)
+            return;
+
+        _initialPageFitPending = true;
+        Dispatcher.BeginInvoke(new Action(() =>
+        {
+            if (!_pdfLoaded || CurrentPage < 0 || CurrentPage >= TotalPages)
+            {
+                _initialPageFitPending = false;
+                return;
+            }
+
+            // The first fit can happen while the thumbnail column is being realised. Fit once more
+            // after that layout pass, using the scroll viewer's final viewport rather than its
+            // pre-resize size.
+            UpdateLayout();
+            FitCurrentPageToViewport();
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (_pdfLoaded && CurrentPage >= 0 && CurrentPage < TotalPages)
+                    FitCurrentPageToViewport();
+                _initialPageFitPending = false;
+            }), DispatcherPriority.Render);
+        }), DispatcherPriority.Loaded);
+    }
+
+    private void FitCurrentPageToViewport()
+    {
+        pagePanel.DoZoomToFitToViewport();
     }
 
     private void FinishFirstPage()
@@ -1030,10 +1049,7 @@ public partial class PdfViewerControl : UserControl, INotifyPropertyChanged, IDi
             size.Height = Math.Max(size.Height, p.Height);
         });
 
-        if (pdf.PageCount > 1)
-            size.Width += /*listThumbnails.ActualWidth*/ 180;
-
-        return new Size(size.Width * 3, size.Height * 3);
+        return size;
     }
 
     public void LoadPdf(string path, string password = null)
@@ -1063,12 +1079,12 @@ public partial class PdfViewerControl : UserControl, INotifyPropertyChanged, IDi
         _awaitingFirstPage = false;
         _renderedPage = -1;
         _renderedFactor = double.NaN;
-        _sourcePath = sourcePath;
+        _sourceVersion = sourcePath == null ? null : wrapper.SourceVersion;
         _lastTilePage = -1;
         _lastTileVisible = Rect.Empty;
         _tileCache.Clear();
         ++_documentGeneration;
-        ++_prefetchGeneration;
+        _prefetchTimer.Stop();
         ++_renderVersion;
 
         _pageRenders = new PdfPageRenderScheduler();
@@ -1089,6 +1105,7 @@ public partial class PdfViewerControl : UserControl, INotifyPropertyChanged, IDi
         _deferPageRender = false;
         _initPage = true;
         _awaitingFirstPage = true;
+        _initialPageFitPending = true;
         ReRenderCurrentPage(fitOnComplete: true);
     }
 

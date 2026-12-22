@@ -228,13 +228,10 @@ Add-XlsxEntry $pptxZip 'ppt/slides/_rels/slide2.xml.rels' '<?xml version="1.0" e
 $pptxZip.Dispose()
 $pptxFs.Dispose()
 
-# v5.0.9: a truncated video for the "unplayable media must not crash the app" guard.
-if (Test-Path -LiteralPath (Join-Path $smoke 'test.mp4')) {
-    $videoBytes = [IO.File]::ReadAllBytes((Join-Path $smoke 'test.mp4'))
-    [IO.File]::WriteAllBytes(
-        (Join-Path $smoke 'test-corrupt.mp4'),
-        $videoBytes[0..([int]($videoBytes.Length * 0.4))])
-}
+# A partial fast-start MP4 may still play. Write only the 16-byte ISO file
+# type box (ftyp/isom), with no movie box or media tracks to render.
+[IO.File]::WriteAllBytes((Join-Path $smoke 'test-corrupt.mp4'), [byte[]](
+    0, 0, 0, 16, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d, 0, 0, 0, 0))
 
 # ---------- 4. Start + plugin loading ----------
 Write-Host "== 4/9 Start and verify plugin loading ==" -ForegroundColor Cyan
@@ -287,9 +284,7 @@ if (Test-Path (Join-Path $smoke 'test.mp4')) {
 # raised on WPFMediaKit's own worker thread, and touching the visual tree from there used to
 # kill the process. The entry expects a log line - the failure has to be reported, not
 # silently swallowed - but the process-alive assertion above is the actual guard.
-if (Test-Path (Join-Path $smoke 'test-corrupt.mp4')) {
-    $previews += @{ File = 'test-corrupt.mp4'; Title = 'test-corrupt.mp4'; ExpectLog = $true }
-}
+$previews += @{ File = 'test-corrupt.mp4'; Title = 'test-corrupt.mp4'; ExpectLog = $true }
 if (Test-Path (Join-Path $smoke 'test.pdf')) {
     $previews += @{ File = 'test.pdf'; Title = 'test.pdf' }
 }
@@ -321,7 +316,17 @@ foreach ($pv in $previews) {
         Assert (($titles -join ' ') -match [regex]::Escape($pv.Title)) "preview window appeared: $($pv.Title)"
     }
     if ($pv.ExpectLog) {
-        Assert ((Get-LogLength) -gt $before) "previewing $label logged an error (expected: corrupt file)"
+        # Match this preview's failure, excluding stale entries and unrelated errors.
+        $log = $logLocations | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+        $newLog = ''
+        if ($log) {
+            $bytes = [IO.File]::ReadAllBytes($log)
+            if ($bytes.Length -gt $before) {
+                $newLog = [Text.Encoding]::UTF8.GetString($bytes, $before, $bytes.Length - $before)
+            }
+        }
+        $expected = 'Video preview failed for "[^"\r\n]*[\\/]' + [regex]::Escape($label) + '"'
+        Assert ($newLog -match $expected) "previewing $label logged an error (expected: corrupt file)"
     }
     else {
         Assert ((Get-LogLength) -eq $before) "previewing $label produced no errors (no new log entries)"
@@ -458,9 +463,11 @@ if (Test-Path -LiteralPath $warmUpDiag) {
 # fallback chain, so it must be complete).
 $translationFile = Join-Path $root 'QuickLookNext\Translations.config'
 [xml]$translations = Get-Content -LiteralPath $translationFile -Raw
+# Read each file as a whole so calls with a line break before the key are covered.
 $usedUpdateKeys = Get-ChildItem (Join-Path $root 'QuickLookNext') -Recurse -Filter *.cs |
-    Select-String -Pattern 'TranslationHelper\.Get\("(Update_[A-Za-z]+)"' -AllMatches |
-    ForEach-Object { $_.Matches } | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
+    ForEach-Object {
+        [regex]::Matches([string](Get-Content -LiteralPath $_.FullName -Raw), 'TranslationHelper\.Get\(\s*"(Update_[A-Za-z0-9_]+)"')
+    } | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
 Assert ($usedUpdateKeys.Count -gt 0) 'found the update UI string keys'
 foreach ($locale in 'en', 'zh-CN', 'zh-TW') {
     $missingKeys = @($usedUpdateKeys | Where-Object { $null -eq $translations.Translations.$locale.SelectSingleNode($_) })
@@ -470,12 +477,30 @@ foreach ($locale in 'en', 'zh-CN', 'zh-TW') {
 # v3.41.0: update prompt - open the real dialog with a fake release; in smoke mode it closes itself after
 # 2 seconds and writes a diagnostic (material + size + button labels + UI language), which the assertions
 # below use for the material and the strings.
-$dialogDiag = Join-Path $smoke 'update-dialog.txt'
+# Keep this offline fixture separate from the manual download/install hooks.
+$promptDir = Join-Path $smoke 'update-prompt'
+New-Item -ItemType Directory -Force -Path $promptDir | Out-Null
+@{
+    tag_name = '9.9.9'
+    name = 'QuickLook-Next 9.9.9'
+    body = 'Smoke test release notes.'
+    html_url = 'https://example.invalid/releases/9.9.9'
+} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $promptDir 'fake-release.json') -Encoding UTF8
+$dialogDiag = Join-Path $promptDir 'update-dialog.txt'
 Remove-Item -LiteralPath $dialogDiag -Force -ErrorAction SilentlyContinue
-Start-Process -FilePath $exe -ArgumentList '/test-update-prompt'
-for ($i = 0; $i -lt 30 -and -not (Test-Path -LiteralPath $dialogDiag); $i++) { Start-Sleep -Milliseconds 300 }
-$dialogText = if (Test-Path -LiteralPath $dialogDiag) { Get-Content -LiteralPath $dialogDiag -Raw } else { '' }
-Get-Process -Name 'QuickLook-Next' -ErrorAction SilentlyContinue | Stop-Process -Force
+$previousSmokeDir = $env:QL_SMOKE_DIR
+try {
+    $env:QL_SMOKE_DIR = $promptDir
+    $prompt = Start-Process -FilePath $exe -ArgumentList '/test-update-prompt' -PassThru
+} finally {
+    $env:QL_SMOKE_DIR = $previousSmokeDir
+}
+try {
+    for ($i = 0; $i -lt 30 -and -not (Test-Path -LiteralPath $dialogDiag); $i++) { Start-Sleep -Milliseconds 300 }
+    $dialogText = if (Test-Path -LiteralPath $dialogDiag) { Get-Content -LiteralPath $dialogDiag -Raw } else { '' }
+} finally {
+    if (-not $prompt.HasExited) { Stop-Process -InputObject $prompt -Force -ErrorAction SilentlyContinue }
+}
 
 Assert ($dialogText -match 'accent-applied=True') 'update dialog uses the same material as the tray menu'
 Assert ($dialogText -match 'material=(host-backdrop|acrylic)') 'update dialog reported the material it used'

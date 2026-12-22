@@ -46,8 +46,11 @@ namespace QuickLookNext;
 
 public partial class ViewerWindow : Window
 {
+    private const double AcrylicTintOpacity = 0.3d;
+
     private Size _customWindowSize = Size.Empty;
-    private bool _ignoreNextWindowSizeChange;
+    private readonly Size _defaultMinimumSize;
+    private bool _userResizing;
     private string _path = string.Empty;
     private readonly PreviewShowGate _showGate = new();
     private readonly PreviewQuiesceGate _quiesceGate = new();
@@ -57,7 +60,13 @@ public partial class ViewerWindow : Window
     private int _lastCursorX;
     private int _lastCursorY;
     private bool _hasLastCursor;
+    // ToBitmapSource freezes its result. Reuse it across window rebuilds.
+    private static ImageSource _sharedIcon;
     private bool _warmShown;
+    // The warm window is already loaded off-screen. Keep it there until the first preview has
+    // either measured its content or crossed the progress threshold, instead of briefly showing
+    // the placeholder 800x600 surface and then resizing it to the final file.
+    private bool _warmWindowAwaitingReveal;
     // v1.3.1: the window is created as a layered window when the user's
     // backdrop is an acrylic material on Win11, so the WCA acrylic renders
     // from the very first frame (see ShouldUseLayeredAcrylic).
@@ -74,6 +83,7 @@ public partial class ViewerWindow : Window
     // bar is hidden only once the cursor has left the top zone.
     private bool _topBarShown;
     private DispatcherTimer _topBarHideTimer;
+    private readonly DispatcherTimer _busyIndicatorDelayTimer;
     // v1.3.5: last WCA acrylic result, reported by DiagnoseBackdrop so the
     // smoke tests can assert the acrylic call really succeeded.
     private bool _lastAcrylicOk;
@@ -82,6 +92,7 @@ public partial class ViewerWindow : Window
     // preview switch flashed through the transparent pages (Markdown especially), so an
     // unchanged backdrop is applied only once.
     private string _lastBackgroundKey;
+    private HwndSource _hwndSource;
 
     /// <summary>
     /// v6.1.1: WPF exposes no IsClosed. The manager keeps the closed instance for one
@@ -114,7 +125,16 @@ public partial class ViewerWindow : Window
         App.RecordStartupPhase("viewer-ctor-context");
 
         InitializeComponent();
+        _defaultMinimumSize = new Size(MinWidth, MinHeight);
         App.RecordStartupPhase("viewer-ctor-xaml");
+
+        _busyIndicatorDelayTimer = new DispatcherTimer(
+            DispatcherPriority.Background,
+            Dispatcher)
+        {
+            Interval = TimeSpan.FromMilliseconds(BusyIndicatorPolicy.DelayMilliseconds),
+        };
+        _busyIndicatorDelayTimer.Tick += OnBusyIndicatorDelayElapsed;
 
         // v1.2.1: start with the user's saved light/dark choice (None = follow system).
         ContextObject.Theme = (Themes)SettingHelper.Get(
@@ -122,18 +142,13 @@ public partial class ViewerWindow : Window
 
         _autoReload = SettingHelper.Get("AutoReload", false);
 
-        Icon = (App.IsWin10 ? Properties.Resources.app_white_png : Properties.Resources.app_png).ToBitmapSource();
+        Icon = _sharedIcon ??= (App.IsWin10 ? Properties.Resources.app_white_png : Properties.Resources.app_png).ToBitmapSource();
         App.RecordStartupPhase("viewer-ctor-icon");
 
         FontFamily = new FontFamily(TranslationHelper.Get("UI_FontFamily", failsafe: "Segoe UI"));
 
-        SizeChanged += SaveWindowSizeOnSizeChanged;
-
-        StateChanged += (_, _) =>
-        {
-            _ignoreNextWindowSizeChange = true;
-            ApplyLayeredWindowRegion();
-        };
+        SizeChanged += (_, _) => ApplyLayeredWindowRegion();
+        StateChanged += (_, _) => ApplyLayeredWindowRegion();
 
         windowFrameContainer.PreviewMouseMove += ShowWindowCaptionContainer;
 
@@ -149,6 +164,8 @@ public partial class ViewerWindow : Window
                 return;
             if (Pinned)
                 return;
+            if (HasVisibleOwnedWindow())
+                return;
             // Defer close to ContextIdle so pending Render/Input operations
             // (e.g. MoveWindow, BringToFront) complete before the window is closed.
             Dispatcher.BeginInvoke(() =>
@@ -163,10 +180,21 @@ public partial class ViewerWindow : Window
             // v6.1.1: WPF has no IsClosed, but the manager now keeps the closed
             // instance until its Background rebuild, and must not Show it again.
             IsClosedWindow = true;
-            // v5.2.0: SystemEvents is process wide - the window must let go of it.
-            Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
+            if (_previewLease)
+            {
+                _previewLease = false;
+                _ = Helpers.PreviewIdle.Shared.ReleaseWhenIdleAsync(Dispatcher);
+            }
+            _contentPlugin = null;
+            _staleViewerContent = null;
+            ContextObject.PendingViewerContent = null;
+            ContextObject.ViewerContent = null;
+            _hwndSource?.RemoveHook(WindowProcedure);
+            _hwndSource = null;
             StopTopBarPolling();
             StopTopBarHideWatch();
+            StopBusyIndicatorDelay();
+            _busyIndicatorDelayTimer.Tick -= OnBusyIndicatorDelayElapsed;
         };
 
         buttonTop.Click += (_, _) =>
@@ -197,6 +225,12 @@ public partial class ViewerWindow : Window
         buttonCloseWindow.Click += (_, _) =>
         {
             Close();
+        };
+
+        buttonOpen.ToolTipOpening += (_, _) =>
+        {
+            if (!string.IsNullOrEmpty(_path))
+                SetOpenWithButtonAndPath();
         };
 
         buttonOpen.Click += (_, _) =>
@@ -230,6 +264,17 @@ public partial class ViewerWindow : Window
 
         // v5.3.0: the caption is icon-only; screen readers need a name for each button.
         SetCaptionAutomationNames();
+    }
+
+    private bool HasVisibleOwnedWindow()
+    {
+        foreach (Window window in OwnedWindows)
+        {
+            if (window.IsVisible)
+                return true;
+        }
+
+        return false;
     }
 
     private void SetCaptionAutomationNames()
@@ -267,12 +312,10 @@ public partial class ViewerWindow : Window
             return;
 
         _warmShown = true;
-        // The warm-up Show fires SizeChanged; do not persist that default
-        // size as the user's custom window size.
-        _ignoreNextWindowSizeChange = true;
 
         var restoreActivated = ShowActivated;
         ShowActivated = false;
+        Opacity = 0d;
         Left = -32000;
         Top = -32000;
         Show();
@@ -297,6 +340,7 @@ public partial class ViewerWindow : Window
     {
         var previousContent = ContextObject?.ViewerContent;
         ContextObject = _contextLease.Replace(Themes.None);
+        UpdateCaptionGlass();
         UpdatePendingContentHost();
 
         // Keep the visual attached while the window switches to the new context. The
@@ -338,15 +382,8 @@ public partial class ViewerWindow : Window
         // wrong screen, so both re-fit (see RefitForCurrentScreen).
         LocationChanged += (_, _) => CheckForMonitorChange();
 
-        try
-        {
-            Microsoft.Win32.SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
-        }
-        catch (Exception ex)
-        {
-            // SystemEvents needs a message pump; if it refuses, the DPI path still works.
-            Debug.WriteLine(ex.Message);
-        }
+        _hwndSource = HwndSource.FromHwnd(new WindowInteropHelper(this).Handle);
+        _hwndSource?.AddHook(WindowProcedure);
 
         if (_layeredAcrylic)
         {
@@ -394,17 +431,37 @@ public partial class ViewerWindow : Window
     }
 
     /// <summary>
-    /// v5.2.0: the display settings changed - a resolution change, a new monitor, another scaling.
-    /// The event arrives on a background thread and the window is a DispatcherObject, so the
-    /// re-fit is queued on the UI thread (and does nothing when the size is still right).
+    /// Window messages replace SystemEvents here. WinForms Screen and SystemEvents
+    /// both create process-wide hidden broadcast windows that can crash during
+    /// Windows shutdown; WM_DISPLAYCHANGE already arrives on this window's UI
+    /// thread and carries the event we need.
     /// </summary>
-    private void OnDisplaySettingsChanged(object sender, EventArgs e)
+    private nint WindowProcedure(nint hwnd, int message, nint wParam, nint lParam, ref bool handled)
     {
+        const int WM_DISPLAYCHANGE = 0x007E;
+        const int WM_SIZING = 0x0214;
+        const int WM_MOVING = 0x0216;
+        const int WM_EXITSIZEMOVE = 0x0232;
+        if ((message == WM_MOVING || message == WM_SIZING) && ContextObject != null)
+            ContextObject.CenterPreviewOnMonitor = false;
+
+        if (message == WM_SIZING)
+            _userResizing = true;
+        else if (message == WM_EXITSIZEMOVE && _userResizing)
+        {
+            _userResizing = false;
+            _customWindowSize = new Size(ActualWidth, ActualHeight);
+        }
+
+        if (message != WM_DISPLAYCHANGE)
+            return IntPtr.Zero;
+
         // A scaling change can arrive as a plain display-settings change as well; re-reporting the
         // window's scale is free when nothing changed (see DisplayScale.Notify).
         DisplayScale.Notify(VisualTreeHelper.GetDpi(this).PixelsPerDip);
 
         Dispatcher.BeginInvoke(new Action(RefitForCurrentScreen), DispatcherPriority.Loaded);
+        return IntPtr.Zero;
     }
 
     protected override void OnActivated(EventArgs e)
@@ -519,7 +576,7 @@ public partial class ViewerWindow : Window
                     // routing, so both 1.3.2 defects are fixed at once.
                     SetGlassFrameThickness(0d);
                     WindowHelper.DisableDwmBlur(this); // clear previous DWM backdrop, restore rounded corners
-                    _lastAcrylicOk = WindowHelper.EnableAcrylicBlur(this, GetAcrylicTintColor(), CurrentTheme == Themes.Dark, 0.4d);
+                    _lastAcrylicOk = WindowHelper.EnableAcrylicBlur(this, GetAcrylicTintColor(), CurrentTheme == Themes.Dark, AcrylicTintOpacity);
                     Background = Brushes.Transparent;
                 }
                 else if (App.IsWin10)
@@ -556,7 +613,7 @@ public partial class ViewerWindow : Window
                     // v1.3.5: same non-layered WCA recipe as Acrylic.
                     SetGlassFrameThickness(0d);
                     WindowHelper.DisableDwmBlur(this);
-                    _lastAcrylicOk = WindowHelper.EnableAcrylicBlur(this, GetAcrylicTintColor(), CurrentTheme == Themes.Dark, 0.4d);
+                    _lastAcrylicOk = WindowHelper.EnableAcrylicBlur(this, GetAcrylicTintColor(), CurrentTheme == Themes.Dark, AcrylicTintOpacity);
                     Background = Brushes.Transparent;
                 }
                 else if (App.IsWin10)
@@ -680,24 +737,6 @@ public partial class ViewerWindow : Window
     /// true) with a low-level mouse hook re-delivering wheel input.
     /// </summary>
     internal static bool ShouldUseLayeredAcrylic() => false;
-
-    private void SaveWindowSizeOnSizeChanged(object sender, SizeChangedEventArgs e)
-    {
-        ApplyLayeredWindowRegion();
-
-        // first shown?
-        if (e.PreviousSize == new Size(0, 0))
-            return;
-        // resize when switching preview?
-        if (_ignoreNextWindowSizeChange)
-        {
-            _ignoreNextWindowSizeChange = false;
-            return;
-        }
-
-        // by user?
-        _customWindowSize = new Size(Width, Height);
-    }
 
     /// <summary>
     /// v1.3.2: keeps the rounded window region in sync with the window size
@@ -910,7 +949,7 @@ public partial class ViewerWindow : Window
     /// </summary>
     private void StartTopBarPolling()
     {
-        if (_topBarPollTimer != null)
+        if (_warmShown || _topBarPollTimer != null)
             return;
 
         _topBarPollTimer = new DispatcherTimer

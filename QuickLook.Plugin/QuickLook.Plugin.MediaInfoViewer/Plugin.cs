@@ -54,7 +54,7 @@ public sealed partial class Plugin : IViewer, IMoreMenuExtended
 
     public void Prepare(string path, ContextObject context)
     {
-        context.PreferredSize = new Size { Width = 800, Height = 600 };
+        context.PreferredSize = ContextObject.DefaultPreviewSize;
     }
 
     public void View(string path, ContextObject context)

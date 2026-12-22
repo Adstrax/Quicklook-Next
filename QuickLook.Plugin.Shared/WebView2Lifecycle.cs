@@ -32,10 +32,7 @@ namespace QuickLook.Plugin.Shared;
 /// the last web-based preview closes. Panels register their WebView2 control
 /// on creation and unregister on dispose; once no control is active, an idle
 /// timer (<c>WebView2IdleTimeoutSeconds</c>, default 300, 0 disables) closes
-/// any still-registered controls and reaps leftover msedgewebview2.exe
-/// processes that belong to this app's WebView2 data folder. The reaping only
-/// matches our own user-data-dir, so the user's Edge or other WebView2 apps
-/// are never touched.
+/// pooled controls on their dispatcher. Forced recovery is reserved for failed initialization.
 /// </summary>
 public static class WebView2Lifecycle
 {
@@ -51,6 +48,7 @@ public static class WebView2Lifecycle
     private static readonly HashSet<WebView2> Active = [];
 
     private static Timer _idleTimer;
+    private static long _idleGeneration;
 
     public static int ActiveCount
     {
@@ -81,6 +79,10 @@ public static class WebView2Lifecycle
     /// <param name="attempt">The attempt that just failed, 1-based.</param>
     public static void RecoverFromFailedInitialization(int attempt = 1)
     {
+        // Do not tear down a browser still serving a pinned preview.
+        if (ActiveCount > 1)
+            return;
+
         // The environment points at the browser/profile that just failed.
         // The retry below must create a new one rather than await the faulted
         // task or reuse a process that is being reaped.
@@ -144,19 +146,20 @@ public static class WebView2Lifecycle
 
         try
         {
-            foreach (var process in System.Diagnostics.Process.GetProcessesByName("msedgewebview2"))
+            var processes = Process.GetProcessesByName("msedgewebview2");
+            try
             {
-                try
+                foreach (var process in processes)
                 {
                     var commandLine = NativeMethods.ProcessCommandLineReader.GetCommandLine(process.Id);
-                    if (commandLine != null &&
-                        commandLine.IndexOf(profileFolder, StringComparison.OrdinalIgnoreCase) >= 0)
+                    if (commandLine?.IndexOf(profileFolder, StringComparison.OrdinalIgnoreCase) >= 0)
                         return true;
                 }
-                finally
-                {
+            }
+            finally
+            {
+                foreach (var process in processes)
                     process.Dispose();
-                }
             }
         }
         catch
@@ -181,6 +184,7 @@ public static class WebView2Lifecycle
         {
             controls = [.. Active];
             Active.Clear();
+            _idleGeneration++;
             _idleTimer?.Dispose();
             _idleTimer = null;
         }
@@ -199,15 +203,6 @@ public static class WebView2Lifecycle
 
         WebView2ControlPool.ClearIdle();
         WebView2EnvironmentCache.Forget();
-
-        // Give Chromium a moment to exit on its own before the process disappears.
-        for (var attempt = 0; attempt < 10; attempt++)
-        {
-            if (Process.GetProcessesByName("msedgewebview2").Length == 0)
-                return;
-
-            Thread.Sleep(100);
-        }
     }
 
     public static void Register(WebView2 webView)
@@ -218,6 +213,7 @@ public static class WebView2Lifecycle
         lock (Sync)
         {
             Active.Add(webView);
+            _idleGeneration++;
 
             // Any activity cancels a pending recycle.
             _idleTimer?.Dispose();
@@ -232,92 +228,42 @@ public static class WebView2Lifecycle
 
         lock (Sync)
         {
-            Active.Remove(webView);
-            if (Active.Count == 0)
-                ArmIdleLocked();
+            if (Active.Remove(webView) && Active.Count == 0)
+                ArmIdleLocked(webView.Dispatcher);
         }
     }
 
-    private static void ArmIdleLocked()
+    private static void ArmIdleLocked(System.Windows.Threading.Dispatcher dispatcher)
     {
-        var timeoutSeconds = SettingHelper.Get("WebView2IdleTimeoutSeconds", 300, "QuickLookNext");
-        if (timeoutSeconds <= 0)
+        var timeout = SettingHelper.Get("WebView2IdleTimeoutSeconds", 300, "QuickLookNext");
+        if (timeout <= 0)
             return;
 
+        var generation = ++_idleGeneration;
         _idleTimer?.Dispose();
-        _idleTimer = new Timer(
-            static _ => OnIdle(),
-            null,
-            TimeSpan.FromSeconds(timeoutSeconds),
-            Timeout.InfiniteTimeSpan);
+        _idleTimer = new Timer(_ =>
+        {
+            if (!dispatcher.HasShutdownStarted)
+                dispatcher.BeginInvoke(new Action(() => OnIdle(generation)));
+        }, null, TimeSpan.FromSeconds(Math.Min(timeout, 4294967)), Timeout.InfiniteTimeSpan);
     }
 
-    private static void OnIdle()
+    private static void OnIdle(long generation)
     {
-        // v3.34.0: drop the pooled controls *before* reaping the browser
-        // processes, so the pool never hands out a controller whose Chromium side
-        // has just been killed.
-        try
-        {
-            WebView2ControlPool.ClearIdle();
-        }
-        catch
-        {
-            // best effort
-        }
-
-        List<WebView2> leftovers;
+        // A disposed timer may already have queued a callback. Check ownership
+        // on the UI thread before touching either the pool or the current timer.
         lock (Sync)
         {
+            if (generation != _idleGeneration || Active.Count != 0)
+                return;
             _idleTimer?.Dispose();
             _idleTimer = null;
-
-            // A new preview started while the timer was pending; skip.
-            if (Active.Count > 0)
-                return;
-
-            leftovers = [.. Active];
         }
 
-        try
-        {
-            var dispatcher = Application.Current?.Dispatcher;
-            if (dispatcher is not null && !dispatcher.CheckAccess())
-            {
-                dispatcher.Invoke(() => CloseLeftovers(leftovers));
-            }
-            else
-            {
-                CloseLeftovers(leftovers);
-            }
-        }
-        catch
-        {
-            // Shutdown races; the process reaper below is the hard guarantee.
-        }
-
-        ReapBrowserProcesses();
+        WebView2ControlPool.ClearIdle();
         WebView2EnvironmentCache.Forget();
-
-        // v3.40.0: the browser is down now, so this is both the cheapest and the
-        // safest moment to drop the profile folders abandoned by earlier failures.
-        WebView2EnvironmentProvider.CleanupLeftoverProfiles();
-    }
-
-    private static void CloseLeftovers(List<WebView2> leftovers)
-    {
-        foreach (var webView in leftovers)
-        {
-            try
-            {
-                // The WPF control's Dispose closes the underlying controller.
-                webView.Dispose();
-            }
-            catch
-            {
-                // Best effort; the process reaper is the hard guarantee.
-            }
-        }
+        // Closing the last controller lets Chromium shut down gracefully.
+        // Other running instances can share this profile.
     }
 
     private static void ReapBrowserProcesses()

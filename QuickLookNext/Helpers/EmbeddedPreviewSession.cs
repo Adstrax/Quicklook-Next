@@ -19,6 +19,7 @@ using QuickLook.Common.Helpers;
 using QuickLook.Common.Plugin;
 using System;
 using System.ComponentModel;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Threading;
@@ -30,7 +31,7 @@ namespace QuickLookNext.Helpers;
 /// the plugin lifecycle separate from the main preview window so switching an
 /// entry cannot interfere with the preview that owns the archive itself.
 /// </summary>
-internal sealed class EmbeddedPreviewSession : IEmbeddedPreviewSession
+internal sealed class EmbeddedPreviewSession : IEmbeddedPreviewSession, IPreviewQuiesce
 {
     private readonly string _path;
     private readonly object _source;
@@ -83,20 +84,24 @@ internal sealed class EmbeddedPreviewSession : IEmbeddedPreviewSession
 
     public event EventHandler Changed;
 
+    private readonly LatestPreviewRequest _requests = new();
+
     public async Task StartAsync()
     {
+        CancellationToken request;
         lock (_sync)
         {
             if (_started || _disposed)
                 return;
 
             _started = true;
+            request = _requests.Begin();
         }
 
         IViewer plugin = null;
         try
         {
-            plugin = await PluginManager.GetInstance().FindMatchAsync(_path).ConfigureAwait(true);
+            plugin = await PluginManager.GetInstance().FindMatchAsync(_path, request).ConfigureAwait(true);
 
             if (IsDisposed)
             {
@@ -106,12 +111,22 @@ internal sealed class EmbeddedPreviewSession : IEmbeddedPreviewSession
 
             await Dispatcher.InvokeAsync(() => BeginView(plugin));
         }
+        catch (OperationCanceledException) when (request.IsCancellationRequested)
+        {
+            CleanupUnusedPlugin(plugin);
+        }
         catch (Exception e)
         {
             ProcessHelper.WriteLog(e.ToString());
             SetError("This file could not be previewed.");
             CleanupPlugin();
         }
+    }
+
+    public void Quiesce()
+    {
+        if (_plugin is IPreviewQuiesce active)
+            active.Quiesce();
     }
 
     public void Dispose()
@@ -122,6 +137,7 @@ internal sealed class EmbeddedPreviewSession : IEmbeddedPreviewSession
                 return;
 
             _disposed = true;
+            _requests.Invalidate();
         }
 
         if (Dispatcher.CheckAccess())
@@ -155,7 +171,7 @@ internal sealed class EmbeddedPreviewSession : IEmbeddedPreviewSession
         var context = new ContextObject
         {
             Source = _source,
-            Theme = Themes.None,
+            Theme = AppThemeState.IsDark ? Themes.Dark : Themes.Light,
             IsBusy = true,
         };
 

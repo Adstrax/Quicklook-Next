@@ -102,7 +102,7 @@ public static class Program
 
             static IEnumerable<string> FetchFiles(string rootPath, string targetFileName)
             {
-                foreach (var file in Directory.GetFiles(rootPath, "*" + Path.GetExtension(targetFileName), SearchOption.AllDirectories))
+                foreach (var file in Directory.EnumerateFiles(rootPath, targetFileName, SearchOption.AllDirectories))
                 {
                     if (string.Equals(Path.GetFileName(file), targetFileName, StringComparison.OrdinalIgnoreCase))
                     {
@@ -123,6 +123,13 @@ public static class Program
         // rest of startup instead of happening at the first preview.
         _ = Task.Run(() => AssemblyIndex.Value);
 
+        StartDesktop();
+    }
+
+    // Keep WPF type resolution out of the JIT path of a forwarding process.
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static void StartDesktop()
+    {
         App.Main();
     }
 }

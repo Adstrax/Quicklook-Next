@@ -6,7 +6,7 @@
 
 ## 1. 项目定位
 
-QuickLook-Next 是 [QL-Win/QuickLook](https://github.com/QL-Win/QuickLook) 4.5.0 的 .NET 10 衍生版。
+QuickLook-Next 是 [QL-Win/QuickLook](https://github.com/QL-Win/QuickLook) 4.5.0 的 .NET 11 衍生版。
 
 它常驻在 Windows 托盘中，监听资源管理器和桌面的文件选择，在用户按下空格、鼠标中键或通过命令行发起请求时，弹出一个预览窗口。项目本身不做文件编辑，核心目标是把“选中文件 -> 找到合适的查看器 -> 尽快显示第一帧”这条链路做得稳定、快速。
 
@@ -257,7 +257,10 @@ public interface IViewer
 
 | 能力 | 用途 |
 | --- | --- |
-| `PreferredSize` / `SetPreferredSizeFit` | 请求窗口尺寸，并按当前显示器可用区域缩放 |
+| `PreferredSize` / `DefaultPreviewSize` | 显式赋值结束之前的自适应请求。默认尺寸为 800 × 600 DIP |
+| `SetPreferredSizeFit` / `SetPreferredLongImageSizeFit` | 普通内容等比适配，长图保留长轴滚动 |
+| `SetPreferredPageSize` | PDF 使用原始页面比例，多页时预留 180 DIP 导航栏 |
+| `SetPreferredWordSize` | Word 沿用页面适配高度，正文按 A4 纵向比例计算宽度，额外预留 256 DIP 目录，受屏幕宽度限制 |
 | `ViewerContent` | 设置当前要显示的面板 |
 | `PendingViewerContent` | 先把内容预加载好，等 `IsBusy = false` 时再原子替换 |
 | `DeferResizeUntilReady` | 图片等查看器在新帧解码完成前不提前改变窗口比例 |
@@ -265,6 +268,12 @@ public interface IViewer
 | `Title` / `Theme` / 顶栏属性 | 控制标题、主题和工具栏外观 |
 | `HostDesktopSize` | 让插件按窗口即将落上的那块屏幕测量尺寸 |
 | `ResizeRequested` / `ApplyPreferredSizeNow` | 内容完成测量后立即请求窗口重排 |
+
+### 6.3 布局与窗口职责
+
+插件在 `Prepare` 或异步测量完成后提交原始内容尺寸。`ContextObject.Layout.cs` 保存本次预览的适配方式，跨屏时重新使用原始尺寸计算，避免累积缩放误差。`Reset` 会清除适配状态。
+
+`ViewerWindow.Layout.cs` 负责目标显示器、DPI、窗口边框、最小尺寸和居中定位。用户手动调整的可缩放窗口仍优先使用手动尺寸。`ViewerWindow.MoreMenu.cs` 负责菜单和命令，`ViewerWindow.Actions.cs` 负责启动预览、切换内容和卸载插件。
 
 可选的 `IPreviewQuiesce` 用于“切换已经开始，但旧内容还要在屏幕上停留一小段时间”的场景。视频、WebView2、Office 等查看器可以实现它，先暂停播放和后台工作，避免旧预览继续占用 CPU 或网络。
 

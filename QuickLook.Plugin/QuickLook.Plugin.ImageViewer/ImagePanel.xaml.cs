@@ -29,7 +29,6 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Runtime.CompilerServices;
-using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
@@ -44,12 +43,14 @@ namespace QuickLook.Plugin.ImageViewer;
 
 public partial class ImagePanel : UserControl, INotifyPropertyChanged, IDisposable
 {
-    private Visibility _backgroundVisibility = Visibility.Visible;
+    // Transparent images must reveal the preview window's Acrylic backdrop. The old checkerboard
+    // tile painted an opaque image-panel background over it, so even a fully transparent PNG looked
+    // like it had a grid behind its pixels.
+    private Visibility _backgroundVisibility = Visibility.Collapsed;
     private ContextObject _contextObject;
     private Point? _dragInitPos;
     private Uri _imageSource;
     private bool _isZoomFactorFirstSet = true;
-    private DateTime _lastZoomTime = DateTime.MinValue;
     /// <summary>
     /// v5.6.6: the wheel can magnify up to 8x now. It used to stop at 3x of the *decoded*
     /// pixels - and because a large image is decoded below its real size (see
@@ -59,6 +60,8 @@ public partial class ImagePanel : UserControl, INotifyPropertyChanged, IDisposab
     /// </summary>
     private double _maxZoomFactor = 8d;
     private MetaProvider _meta;
+    private readonly LatestPreviewRequest _metadataRequest = new();
+    private bool _metadataStarted;
     private double _minZoomFactor = 0.1d;
     private BitmapScalingMode _renderMode = BitmapScalingMode.Linear;
     private bool _showZoomLevelInfo = true;
@@ -75,9 +78,11 @@ public partial class ImagePanel : UserControl, INotifyPropertyChanged, IDisposab
     private Visibility _metaIconVisibility = Visibility.Visible;
     private bool _contentReadyFired;
     private DispatcherTimer _readyTimer;
+    private DispatcherTimer _zoomChangedTimer;
     private bool _applyingSourceSize;
     private bool _quiesced;
     private bool _useLongImageScrolling;
+    private bool _fitViewportUpdatePending;
 
     /// <summary>
     /// v5.6.6: waits for the zoom to settle before asking for more detail, so a flick of the wheel
@@ -97,10 +102,7 @@ public partial class ImagePanel : UserControl, INotifyPropertyChanged, IDisposab
 
         buttonReverseColor.Click += OnReverseColorOnClick;
 
-        buttonMeta.Click += (sender, e) =>
-            textMeta.Visibility = textMeta.Visibility == Visibility.Collapsed
-                ? Visibility.Visible
-                : Visibility.Collapsed;
+        buttonMeta.Click += (sender, e) => ToggleMetadata();
 
         buttonBackgroundColour.Click += OnBackgroundColourOnClick;
 
@@ -115,9 +117,21 @@ public partial class ImagePanel : UserControl, INotifyPropertyChanged, IDisposab
             _detailTimer.Stop();
             RequestMoreDetailIfNeeded();
         };
+        _zoomChangedTimer = new DispatcherTimer(DispatcherPriority.Background)
+        {
+            Interval = TimeSpan.FromMilliseconds(500),
+        };
+        _zoomChangedTimer.Tick += (_, _) =>
+        {
+            _zoomChangedTimer.Stop();
+            if (!_quiesced)
+                ZoomChanged?.Invoke(this, EventArgs.Empty);
+        };
         viewPanelImage.SourceSizeChanged += OnSourceSizeChanged;
         viewPanelImage.ImageLoaded += (sender, e) =>
         {
+            HideImageLoadError();
+
             if (viewPanelImage.Source is BitmapSource bitmap &&
                 (long)bitmap.PixelWidth * bitmap.PixelHeight > LargeImageDecodeGate.ThresholdPixels)
             {
@@ -140,6 +154,7 @@ public partial class ImagePanel : UserControl, INotifyPropertyChanged, IDisposab
                     DoZoomToFit();
             }), DispatcherPriority.Render);
         };
+        viewPanelImage.ImageLoadFailed += (_, e) => ShowImageLoadError(e.Exception);
 
         // v1.2.14: if the first frame never arrives (slow or failed decode),
         // swap the content in after a timeout so the window is not stuck on the
@@ -147,6 +162,9 @@ public partial class ImagePanel : UserControl, INotifyPropertyChanged, IDisposab
         _readyTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
         _readyTimer.Tick += (_, _) =>
         {
+            if (viewPanelImage?.Source == null)
+                ShowImageLoadError(null, timedOut: true);
+
             if (FireContentReady() && ContextObject != null)
                 ContextObject.IsBusy = false;
         };
@@ -156,7 +174,22 @@ public partial class ImagePanel : UserControl, INotifyPropertyChanged, IDisposab
         viewPanel.MouseLeftButtonDown += ViewPanel_MouseLeftButtonDown;
         viewPanel.MouseMove += ViewPanel_MouseMove;
         viewPanel.MouseDoubleClick += ViewPanel_MouseDoubleClick;
-        viewPanel.ScrollChanged += (_, _) => ViewChanged?.Invoke(this, EventArgs.Empty);
+        viewPanel.ScrollChanged += (_, e) =>
+        {
+            if (UseLongImageScrolling && ZoomToFit && !_fitViewportUpdatePending &&
+                (e.ViewportWidthChange != 0 || e.ViewportHeightChange != 0))
+            {
+                _fitViewportUpdatePending = true;
+                Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    _fitViewportUpdatePending = false;
+                    if (IsLoaded && !_quiesced && ZoomToFit)
+                        DoZoomToFit();
+                }), DispatcherPriority.Loaded);
+            }
+
+            ViewChanged?.Invoke(this, EventArgs.Empty);
+        };
 
         viewPanel.ManipulationInertiaStarting += ViewPanel_ManipulationInertiaStarting;
         viewPanel.ManipulationStarting += ViewPanel_ManipulationStarting;
@@ -170,7 +203,7 @@ public partial class ImagePanel : UserControl, INotifyPropertyChanged, IDisposab
 
         _ = meta.GetSize();
 
-        LoadMetaAsync();
+
         Theme = ContextObject.Theme;
     }
 
@@ -419,8 +452,11 @@ public partial class ImagePanel : UserControl, INotifyPropertyChanged, IDisposab
     public void Dispose()
     {
         _quiesced = true;
+        _metadataRequest.Invalidate();
         _detailTimer?.Stop();
         _detailTimer = null;
+        _zoomChangedTimer?.Stop();
+        _zoomChangedTimer = null;
         _readyTimer?.Stop();
         _readyTimer = null;
         viewPanelImage?.Dispose();
@@ -437,7 +473,9 @@ public partial class ImagePanel : UserControl, INotifyPropertyChanged, IDisposab
             return;
 
         _quiesced = true;
+        _metadataRequest.Invalidate();
         _detailTimer?.Stop();
+        _zoomChangedTimer?.Stop();
         _readyTimer?.Stop();
         viewPanelImage?.Quiesce();
     }
@@ -518,48 +556,64 @@ public partial class ImagePanel : UserControl, INotifyPropertyChanged, IDisposab
         SettingHelper.Set("LastTheme", (int)Theme, "QuickLook.Plugin.ImageViewer");
     }
 
-    /// <summary>
-    /// v1.2.13: build the metadata panel on a background thread so the native
-    /// exiv2 call no longer sits between the window showing and the first image
-    /// frame (the spinner). The text is applied to the UI once ready.
-    /// </summary>
-    private void LoadMetaAsync()
+    internal void ToggleMetadata()
     {
-        _ = Task.Run(() =>
+        if (_quiesced || Meta == null)
+            return;
+
+        textMeta.Visibility = textMeta.Visibility == Visibility.Collapsed
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+        if (_metadataStarted)
+            return;
+
+        _metadataStarted = true;
+        textMeta.Text = "…";
+        _ = LoadMetaAsync(Meta);
+    }
+
+    private async Task LoadMetaAsync(MetaProvider meta)
+    {
+        var request = _metadataRequest.Begin();
+        try
         {
-            try
+            var entries = await Task.Run(() =>
             {
-                var entries = Meta.GetExif().Values
+                var values = meta.GetExif().Values;
+                request.ThrowIfCancellationRequested();
+                return values
                     .Where(m => !string.IsNullOrWhiteSpace(m.Item1) && !string.IsNullOrWhiteSpace(m.Item2))
                     .Select(m => (Label: m.Item1, Value: m.Item2))
                     .ToList();
-
-                Dispatcher.BeginInvoke(new Action(() =>
-                {
-                    if (_quiesced)
-                        return;
-
-                    textMeta.Inlines.Clear();
-                    foreach (var (label, value) in entries)
-                    {
-                        textMeta.Inlines.Add(new Run(label) { FontWeight = FontWeights.SemiBold });
-                        textMeta.Inlines.Add(": ");
-                        textMeta.Inlines.Add(value);
-                        textMeta.Inlines.Add("\r\n");
-                    }
-
-                    if (textMeta.Inlines.Count > 0)
-                        textMeta.Inlines.Remove(textMeta.Inlines.LastInline);
-                    else
-                        MetaIconVisibility = Visibility.Collapsed;
-                }), DispatcherPriority.Background);
-            }
-            catch (Exception e)
+            }, request);
+            if (request.IsCancellationRequested)
+                return;
+            if (entries.Count == 0)
             {
-                Debug.WriteLine(e);
+                ShowMissingMetadata();
+                return;
             }
-        });
+
+            textMeta.Inlines.Clear();
+            foreach (var (label, value) in entries)
+            {
+                if (textMeta.Inlines.Count > 0)
+                    textMeta.Inlines.Add(new LineBreak());
+                textMeta.Inlines.Add(new Run(label) { FontWeight = FontWeights.SemiBold });
+                textMeta.Inlines.Add(": ");
+                textMeta.Inlines.Add(value);
+            }
+        }
+        catch (OperationCanceledException) when (request.IsCancellationRequested) { }
+        catch (Exception e)
+        {
+            Debug.WriteLine(e);
+            if (!request.IsCancellationRequested)
+                ShowMissingMetadata();
+        }
     }
+
+    private void ShowMissingMetadata() => textMeta.Text = GetImageString("Image_NoMetadata", "No image information available");
 
     public event EventHandler<int> ImageScrolled;
 
@@ -592,6 +646,107 @@ public partial class ImagePanel : UserControl, INotifyPropertyChanged, IDisposab
         ContentReady?.Invoke();
         return true;
     }
+
+    private void ShowImageLoadError(Exception exception, bool timedOut = false)
+    {
+        if (_quiesced || errorPanel == null)
+            return;
+
+        var path = _imageSource?.LocalPath;
+        var fileName = string.IsNullOrWhiteSpace(path)
+            ? Path.GetFileName(ContextObject?.Title)
+            : Path.GetFileName(path);
+
+        errorTitle.Text = GetImageString(
+            "Image_PreviewFailedTitle", "Image preview failed");
+        errorFileName.Text = string.IsNullOrWhiteSpace(fileName) ? "?" : fileName;
+        errorReason.Text = timedOut
+            ? GetImageString(
+                "Image_PreviewFailedTimeout",
+                "The image did not finish loading. It may be damaged or unusually large.")
+            : GetImageFailureReason(exception);
+        errorHint.Text = GetImageString(
+            "Image_PreviewFailedHint",
+            "Check that the file is complete, or open it in another application. Diagnostic details are available in the log.");
+
+        var detail = exception?.GetBaseException().Message?.Trim();
+        if (string.IsNullOrWhiteSpace(detail))
+        {
+            errorDetail.Text = string.Empty;
+            errorDetail.Visibility = Visibility.Collapsed;
+        }
+        else
+        {
+            errorDetail.Text = string.Format(
+                GetImageString("Image_PreviewFailedDetails", "Details: {0}"),
+                detail.Length > 300 ? detail[..300] + "..." : detail);
+            errorDetail.Visibility = Visibility.Visible;
+        }
+
+        viewPanel.Visibility = Visibility.Collapsed;
+        imageActions.Visibility = Visibility.Collapsed;
+        textMeta.Visibility = Visibility.Collapsed;
+        zoomLevelInfo.Visibility = Visibility.Collapsed;
+        errorPanel.Visibility = Visibility.Visible;
+
+        FireContentReady();
+        if (ContextObject != null)
+            ContextObject.IsBusy = false;
+    }
+
+    private void HideImageLoadError()
+    {
+        if (errorPanel == null || errorPanel.Visibility != Visibility.Visible)
+            return;
+
+        errorPanel.Visibility = Visibility.Collapsed;
+        viewPanel.Visibility = Visibility.Visible;
+        imageActions.Visibility = Visibility.Collapsed;
+        textMeta.Visibility = Visibility.Collapsed;
+        zoomLevelInfo.Visibility = Visibility.Visible;
+    }
+
+    private static string GetImageFailureReason(Exception exception)
+    {
+        exception = exception?.GetBaseException();
+
+        return exception switch
+        {
+            UnauthorizedAccessException => GetImageString(
+                "Image_PreviewFailedAccess",
+                "The file could not be read because access was denied."),
+            FileNotFoundException or DirectoryNotFoundException => GetImageString(
+                "Image_PreviewFailedMissing",
+                "The file could not be found. It may have been moved or deleted."),
+            IOException => GetImageString(
+                "Image_PreviewFailedRead",
+                "The file could not be read. It may be in use, incomplete, or stored on an unavailable device."),
+            ImageContainerTruncatedException => GetImageString(
+                "Image_PreviewFailedStructure",
+                "The image file is incomplete. Its container ends before the expected image data."),
+            ImageFileTypeMismatchException => GetImageString(
+                "Image_PreviewFailedMismatch",
+                "The file content does not match its image extension."),
+            ImageContainerMalformedException => GetImageString(
+                "Image_PreviewFailedMalformed",
+                "The image container is invalid or damaged and cannot be read."),
+            InvalidDataException => GetImageString(
+                "Image_PreviewFailedStructure",
+                "The image file is incomplete. Its container ends before the expected image data."),
+            NotSupportedException => GetImageString(
+                "Image_PreviewFailedUnsupported",
+                "The image format is not supported by the available decoders."),
+            _ => GetImageString(
+                "Image_PreviewFailedDecode",
+                "The decoder could not produce a picture. The file may be damaged, incomplete, or in an unsupported format."),
+        };
+    }
+
+    private static string GetImageString(string id, string fallback)
+        => TranslationHelper.Get(
+            id,
+            failsafe: fallback,
+            domain: "QuickLook.Plugin.ImageViewer");
 
     private void ImagePanel_SizeChanged(object sender, SizeChangedEventArgs e)
     {
@@ -677,10 +832,14 @@ public partial class ImagePanel : UserControl, INotifyPropertyChanged, IDisposab
             : Size.Empty;
         var longImage = UseLongImageScrolling && ImageZoom.IsLongImage(imageSize);
         var controlPressed = (Keyboard.Modifiers & ModifierKeys.Control) != 0;
+        var viewport = new Size(viewPanel.ViewportWidth, viewPanel.ViewportHeight);
 
-        // A long image already opens at a readable scale, so the ordinary wheel is more useful
-        // for moving through it. Ctrl+wheel still zooms, matching the rest of the image viewer.
-        if (longImage && !controlPressed)
+        // A long image whose fitted long axis actually overflows opens at a readable scale, so the
+        // ordinary wheel is more useful for moving through it. Ultra-thin strips can fit completely
+        // after the responsive window sizing, where consuming the wheel for a no-op scroll would
+        // stop zooming entirely. Ctrl+wheel always zooms.
+        if (longImage && !controlPressed &&
+            ImageZoom.HasLongAxisOverflow(viewport, imageSize, ZoomFactor))
         {
             ScrollImageByWheel(e.Delta, imageSize.Width > imageSize.Height);
             return;
@@ -783,13 +942,36 @@ public partial class ImagePanel : UserControl, INotifyPropertyChanged, IDisposab
     }
 
     /// <summary>
+    /// Fits explicitly measured content to the scroll viewer's current viewport. The PDF viewer uses
+    /// this after the host has resized and laid out the page: its image source can still reflect the
+    /// previous viewport for one layout pass, which made an A2 page fit the full window and then be
+    /// clipped by the thumbnail column.
+    /// </summary>
+    public void DoZoomToFitToViewport()
+    {
+        if (viewPanelImage?.Source is not { } source ||
+            source.Width <= 0d || source.Height <= 0d)
+            return;
+
+        var viewport = GetViewportSize();
+        if (viewport.Width <= 0d || viewport.Height <= 0d)
+            viewport = new Size(viewPanel.ActualWidth, viewPanel.ActualHeight);
+        if (viewport.Width <= 0d || viewport.Height <= 0d)
+            return;
+
+        var contentSize = new Size(source.Width, source.Height);
+        ZoomToFitFactor = UseLongImageScrolling
+            ? ImageZoom.ImageFitFactor(viewport, contentSize)
+            : ImageZoom.FitFactor(viewport, contentSize);
+        Zoom(ZoomToFitFactor, false, true);
+    }
+
+    /// <summary>
     /// v6.1.2: lets the PDF viewer ask the exact question the fit zoom asks, so
     /// its bitmap is rendered for the same viewport the image will be fitted to.
     /// </summary>
     public double GetZoomToFitFactor(Size contentSize)
-        => ImageZoom.FitFactor(
-            new Size(viewPanel.ActualWidth, viewPanel.ActualHeight),
-            contentSize);
+        => ImageZoom.FitFactor(GetFitViewport(), contentSize);
 
     private void UpdateZoomToFitFactor()
     {
@@ -802,11 +984,7 @@ public partial class ImagePanel : UserControl, INotifyPropertyChanged, IDisposab
         if (viewPanel.ActualWidth <= 0 || viewPanel.ActualHeight <= 0)
             return; // layout not ready yet; SizeChanged will re-run this
 
-        var viewport = UseLongImageScrolling
-            ? new Size(
-                viewPanel.ViewportWidth > 0d ? viewPanel.ViewportWidth : viewPanel.ActualWidth,
-                viewPanel.ViewportHeight > 0d ? viewPanel.ViewportHeight : viewPanel.ActualHeight)
-            : new Size(viewPanel.ActualWidth, viewPanel.ActualHeight);
+        var viewport = GetFitViewport();
 
         ZoomToFitFactor = UseLongImageScrolling
             ? ImageZoom.ImageFitFactor(
@@ -815,6 +993,22 @@ public partial class ImagePanel : UserControl, INotifyPropertyChanged, IDisposab
             : ImageZoom.FitFactor(
                 viewport,
                 new Size(viewPanelImage.Source.Width, viewPanelImage.Source.Height));
+    }
+
+    /// <summary>
+    /// The scroll viewer's content area excludes its scrollbars and is the only region a fitted
+    /// page can occupy without being clipped. ActualWidth can still describe the pre-scrollbar
+    /// layout during the first PDF pass, so prefer the realised viewport.
+    /// </summary>
+    private Size GetFitViewport()
+    {
+        var width = viewPanel.ViewportWidth > 0d && !double.IsNaN(viewPanel.ViewportWidth)
+            ? viewPanel.ViewportWidth
+            : viewPanel.ActualWidth;
+        var height = viewPanel.ViewportHeight > 0d && !double.IsNaN(viewPanel.ViewportHeight)
+            ? viewPanel.ViewportHeight
+            : viewPanel.ActualHeight;
+        return new Size(width, height);
     }
 
     public void ResetZoom()
@@ -836,15 +1030,17 @@ public partial class ImagePanel : UserControl, INotifyPropertyChanged, IDisposab
         // already sits near 1:1 barely moved. That is why zooming felt different from picture to
         // picture. A notch now steps towards a landmark and lands on it only when it was heading
         // there anyway, which keeps 100% and "exactly fit" reachable without the jump.
-        factor = ImageZoom.LandOnLandmark(ZoomFactor, factor, ZoomToFitFactor);
+        if (!isToFit)
+        {
+            factor = ImageZoom.LandOnLandmark(ZoomFactor, factor, ZoomToFitFactor);
 
-        // v6.1.0: the bitmap now keeps its own coordinate space, so "100%" is the file's 1:1
-        // size translated into this bitmap's zoom: source size / file size.
-        var oneToOne = DecodeScale > 0 ? 1d / DecodeScale : 1d;
-        factor = ImageZoom.LandOnLandmark(ZoomFactor, factor, oneToOne);
+            // Translate 100% in the original file into the decoded bitmap's coordinate space.
+            var oneToOne = DecodeScale > 0 ? 1d / DecodeScale : 1d;
+            factor = ImageZoom.LandOnLandmark(ZoomFactor, factor, oneToOne);
+        }
 
-        factor = Math.Max(factor, MinZoomFactor);
-        factor = Math.Min(factor, EffectiveMaxZoomFactor);
+        factor = ImageZoom.LimitZoom(
+            factor, MinZoomFactor, EffectiveMaxZoomFactor, ZoomToFitFactor);
 
         ZoomFactor = factor;
         ZoomToFit = isToFit || Math.Abs(factor - ZoomToFitFactor) < 0.001d;
@@ -860,13 +1056,8 @@ public partial class ImagePanel : UserControl, INotifyPropertyChanged, IDisposab
             ((Storyboard)zoomLevelInfo.FindResource("StoryboardShowZoomLevelInfo")).Begin();
 
         var sourceSize = new Size(viewPanelImage.Source.Width, viewPanelImage.Source.Height);
-        var longImage = UseLongImageScrolling && ImageZoom.IsLongImage(sourceSize);
         var position = ZoomToFit
-            ? longImage
-                ? sourceSize.Height > sourceSize.Width
-                    ? new Point(sourceSize.Width / 2, 0)
-                    : new Point(0, sourceSize.Height / 2)
-                : new Point(sourceSize.Width / 2, sourceSize.Height / 2)
+            ? new Point(sourceSize.Width / 2, sourceSize.Height / 2)
             : Mouse.GetPosition(viewPanelImage);
 
         viewPanelImage.LayoutTransform = new ScaleTransform(factor, factor);
@@ -878,18 +1069,12 @@ public partial class ImagePanel : UserControl, INotifyPropertyChanged, IDisposab
         viewPanel.ScrollToVerticalOffset(0);
         UpdateLayout();
 
-        var offset = viewPanelImage.TranslatePoint(position, viewPanel) - Mouse.GetPosition(viewPanel);
+        var offset = ZoomToFit && UseLongImageScrolling && ImageZoom.IsLongImage(sourceSize)
+            ? new Vector(viewPanel.ScrollableWidth / 2, viewPanel.ScrollableHeight / 2)
+            : viewPanelImage.TranslatePoint(position, viewPanel) - Mouse.GetPosition(viewPanel);
         viewPanel.ScrollToHorizontalOffset(offset.X);
         viewPanel.ScrollToVerticalOffset(offset.Y);
         UpdateLayout();
-
-        // Fit is also the reset gesture for a long image: always return to its beginning instead
-        // of opening halfway through it because the centre of the source anchored to the pointer.
-        if (ZoomToFit && longImage)
-        {
-            viewPanel.ScrollToHorizontalOffset(0);
-            viewPanel.ScrollToVerticalOffset(0);
-        }
 
         ViewChanged?.Invoke(this, EventArgs.Empty);
 
@@ -1009,18 +1194,11 @@ public partial class ImagePanel : UserControl, INotifyPropertyChanged, IDisposab
 
     private void FireZoomChangedEvent()
     {
-        _lastZoomTime = DateTime.Now;
+        if (_quiesced || _zoomChangedTimer == null)
+            return;
 
-        Task.Delay(500).ContinueWith(t =>
-        {
-            if (DateTime.Now - _lastZoomTime < TimeSpan.FromSeconds(0.5))
-                return;
-
-            Debug.WriteLine($"FireZoomChangedEvent fired: {Thread.CurrentThread.ManagedThreadId}");
-
-            Dispatcher.BeginInvoke(new Action(() => ZoomChanged?.Invoke(this, EventArgs.Empty)),
-                DispatcherPriority.Background);
-        });
+        _zoomChangedTimer.Stop();
+        _zoomChangedTimer.Start();
     }
 
     [NotifyPropertyChangedInvocator]

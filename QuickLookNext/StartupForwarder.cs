@@ -43,7 +43,7 @@ internal static class StartupForwarder
 
         // Same checks as App.EnsureFirstInstance: only forward a real path
         // (switches like /autorun belong to the first-instance startup).
-        if (!Directory.Exists(path) && !File.Exists(path))
+        if (!Path.Exists(path))
             return false;
 
         // A named mutex held by the first instance is the cheapest reliable

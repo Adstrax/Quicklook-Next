@@ -15,6 +15,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
+using QuickLook.Common.ExtensionMethods;
 using QuickLook.Common.Helpers;
 using QuickLook.Common.Plugin;
 using System;
@@ -118,10 +119,10 @@ internal static class PreviewWarmUp
     /// is what started the preparation, that preview is the thing that must not compete
     /// with it.
     /// </summary>
-    private static readonly TimeSpan FirstDelay = TimeSpan.FromSeconds(3);
+    private static readonly TimeSpan FirstDelay = TimeSpan.FromMilliseconds(600);
 
     /// <summary>Pause between two families, so input is never held up for long.</summary>
-    private static readonly TimeSpan BetweenFamilies = TimeSpan.FromMilliseconds(500);
+    private static readonly TimeSpan BetweenFamilies = TimeSpan.FromSeconds(1);
 
     /// <summary>
     /// How long a single family may take. The panels load their content
@@ -164,6 +165,17 @@ internal static class PreviewWarmUp
 
     private static readonly string[] _warmed = new string[Families.Count];
     private static int _warmedCount;
+    private static readonly HashSet<string> Previewed = new(StringComparer.OrdinalIgnoreCase);
+
+    // A real panel already paid the startup cost, even if it has since closed.
+    internal static void NoteFamily(string name)
+    {
+        if (name != null && Families.ContainsKey(name))
+            Previewed.Add(name);
+    }
+
+    internal static bool NeedsSample(string name) => !Previewed.Contains(name);
+
     private static bool _started;
 
     /// <summary>
@@ -175,11 +187,6 @@ internal static class PreviewWarmUp
 
     /// <summary>How long after a preview request the warm-up keeps its hands off the UI thread.</summary>
     private static readonly TimeSpan PreviewQuiet = TimeSpan.FromMilliseconds(1200);
-
-    /// <summary>The longest the warm-up waits for that quiet moment before going ahead.</summary>
-    private static readonly TimeSpan PreviewQuietLimit = TimeSpan.FromSeconds(5);
-
-    private static readonly TimeSpan PreviewQuietPoll = TimeSpan.FromMilliseconds(200);
 
     /// <summary>
     /// Called (on the UI thread) whenever a real preview is about to be shown.
@@ -204,6 +211,7 @@ internal static class PreviewWarmUp
         _started = false;
         _warmedCount = 0;
         Array.Clear(_warmed);
+        Previewed.Clear();
     }
 
     internal static void Start(bool afterFirstPreview = false)
@@ -228,7 +236,7 @@ internal static class PreviewWarmUp
                 List<string> families;
                 try
                 {
-                families = await Task.Run(() => ChooseFamilies(CurrentFamilyCountChoice.Count));
+                    families = await Task.Run(() => ChooseFamilies(CurrentFamilyCountChoice.Count));
                 }
                 catch
                 {
@@ -239,7 +247,7 @@ internal static class PreviewWarmUp
                 if (families.Count == 0)
                     return;
 
-                ProcessHelper.WriteLog(
+                System.Diagnostics.Debug.WriteLine(
                     $"Preview warm-up: preparing {families.Count} families " +
                     $"({string.Join(", ", families)})");
 
@@ -249,11 +257,10 @@ internal static class PreviewWarmUp
                 foreach (var family in families)
                 {
                     await WaitForPreviewQuietAsync();
-
-                    // A request queued while the previous family loaded must be
-                    // dispatched before the next panel build: the loop's awaits
-                    // otherwise resume at Normal priority, ahead of it.
-                    await YieldToDispatcherAsync(DispatcherPriority.Background);
+                    if (PreviewCaches.IsUnderPressure)
+                        break;
+                    if (!NeedsSample(family))
+                        continue;
 
                     try
                     {
@@ -268,6 +275,9 @@ internal static class PreviewWarmUp
                 }
 
                 WriteDiagnostics();
+                if (_warmedCount > 0 && Application.Current?.Dispatcher is { } dispatcher &&
+                    (LowMemoryMode.WillReleaseMemory || PreviewCaches.IsUnderPressure))
+                    _ = PreviewIdle.Shared.AfterWarmUpAsync(dispatcher);
             }),
             DispatcherPriority.ApplicationIdle);
     }
@@ -275,22 +285,34 @@ internal static class PreviewWarmUp
     /// <summary>
     /// Waits until no preview has been requested for <see cref="PreviewQuiet"/>, so a
     /// panel build does not hold the UI thread when someone asks for a preview.
-    /// Bounded by <see cref="PreviewQuietLimit"/>: a user who previews continuously
-    /// still gets a completed warm-up eventually.
+    /// Recheck after yielding so input queued during the delay wins as well.
     /// </summary>
     private static async Task WaitForPreviewQuietAsync()
     {
-        var deadline = Environment.TickCount64 + (long)PreviewQuietLimit.TotalMilliseconds;
-
-        while (Environment.TickCount64 < deadline)
+        while (true)
         {
-            var since = Environment.TickCount64 - Volatile.Read(ref _lastPreviewRequestMs);
-            if (since >= (long)PreviewQuiet.TotalMilliseconds)
-                return;
+            await YieldToDispatcherAsync(DispatcherPriority.Background);
+            var delay = RemainingQuietDelayMs;
+            if (delay > 0)
+            {
+                await Task.Delay(delay);
+                continue;
+            }
 
-            await Task.Delay(PreviewQuietPoll);
+            var resume = PreviewIdle.Shared.WaitForWarmUpAsync(LowMemoryMode.WillReleaseMemory);
+            if (resume.IsCompleted)
+                return;
+            await resume;
+            // Opening a preview restarted the quiet period.
         }
     }
+
+    internal static int RemainingQuietDelayMs =>
+        QuietDelayMs(Environment.TickCount64, Volatile.Read(ref _lastPreviewRequestMs));
+
+    internal static int QuietDelayMs(long now, long lastRequest) =>
+        lastRequest == 0 ? 0 : (int)Math.Clamp(PreviewQuiet.TotalMilliseconds - (now - lastRequest),
+            0, PreviewQuiet.TotalMilliseconds);
 
     /// <summary>
     /// Finishes once the dispatcher has drained everything at a higher priority than
@@ -351,6 +373,16 @@ internal static class PreviewWarmUp
 
     private static async Task WarmOneAsync(string pluginName)
     {
+        // ZIP construction and temp-file I/O can stall input. Check again once
+        // the sample is ready, since a real request may have arrived meanwhile.
+        var sample = await Task.Run(() => WarmUpSamples.Create(Families[pluginName]));
+        if (sample == null)
+            return;
+
+        await WaitForPreviewQuietAsync();
+        if (!NeedsSample(pluginName) || PreviewCaches.IsUnderPressure)
+            return;
+
         var host = ViewWindowManager.GetInstance().CurrentViewerWindow;
         if (host == null)
             return;
@@ -364,23 +396,13 @@ internal static class PreviewWarmUp
         if (plugin == null)
             return;
 
-        // v5.8.0: the session start means a preview is on screen while the families are
-        // prepared - and a plugin keeps its panel in its own fields (View assigns them,
-        // Cleanup disposes them), so preparing the family that is on screen right now would
-        // take that panel out from under the user. It is the one family that has already
-        // paid for itself anyway.
-        // The comparison is by name, not by instance: the same plugin can be loaded more than
-        // once (the built-in folder is discovered on its own, and a copy of it can be loaded
-        // from the data folder as well), and the instance the warm-up resolved is not
-        // necessarily the one the window is showing.
-        if (IsOnScreen(host, pluginName))
+        if (IsOnScreen(host, pluginName) || PreviewCaches.IsUnderPressure)
             return;
 
+        // The manager keeps the discovery instance for the process lifetime.
+        // Match the real preview lifecycle without recording a usage event.
         manager.EnsurePluginReady(plugin);
-
-        var sample = WarmUpSamples.Create(Families[pluginName]);
-        if (sample == null)
-            return;
+        plugin = plugin.GetType().CreateInstance<IViewer>();
 
         // A throwaway context: the panel is built and thrown away, so nothing is
         // ever attached to (or shown in) the real preview window.
@@ -419,20 +441,9 @@ internal static class PreviewWarmUp
             context.ViewerContent = null;
             context.PendingViewerContent = null;
 
-            // ... and if the user previewed this very family while the sample was loading,
-            // the plugin's fields are the user's panel now, so Cleanup must be left to the
-            // window that owns it.
-            if (!IsOnScreen(host, pluginName))
-            {
-                try
-                {
-                    plugin.Cleanup();
-                }
-                catch
-                {
-                    // Best effort.
-                }
-            }
+            // A live preview of this family owns a different instance.
+            try { plugin.Cleanup(); }
+            catch (Exception ex) { System.Diagnostics.Debug.WriteLine(ex); }
         }
     }
 

@@ -27,7 +27,7 @@ namespace QuickLook.Plugin.InfoPanel;
 
 public partial class InfoPanel : UserControl
 {
-    private bool _stop;
+    private volatile bool _stop;
 
     public InfoPanel()
     {
@@ -101,12 +101,15 @@ public partial class InfoPanel : UserControl
             }
             else if (Directory.Exists(path))
             {
-                FileHelper.CountFolder(path, ref _stop,
-                    out var totalDirsL, out var totalFilesL, out var totalSizeL);
+                bool parallel = Path.IsPathFullyQualified(path)
+                    && !path.StartsWith(@"\\") && new DriveInfo(Path.GetPathRoot(path)).DriveType == DriveType.Fixed;
+                var (totalDirsL, totalFilesL, totalSizeL) = FolderScan.Count(path, () => Stop,
+                    parallel);
 
                 if (!Stop)
                     Dispatcher.Invoke(() =>
                     {
+                        if (Stop) return;
                         string t;
                         var folders = totalDirsL == 0
                             ? string.Empty
@@ -126,6 +129,9 @@ public partial class InfoPanel : UserControl
 
                         totalSize.Text = totalSizeL.ToPrettySize(2);
                         itemCount.Text = t;
+                        if (QuickLookNext.App.IsTimingEnabled)
+                            QuickLookNext.App.RecordPreviewPhase(
+                                $"folder-ready-managed-{totalDirsL}-{totalFilesL}-{totalSizeL}", path);
                     });
             }
         });

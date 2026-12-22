@@ -22,6 +22,31 @@ namespace QuickLook.Tests;
 /// </summary>
 internal class OfficePanelCacheTests : SettingsFixture
 {
+    public void PictureCopiesRespectCancellationAndRemainingBudget()
+    {
+        var source = Directory.CreateDirectory(Path.Combine(Root, "pictures")).FullName;
+        var destination = Path.Combine(Root, "copy");
+        File.WriteAllBytes(Path.Combine(source, "a.png"), [1, 2, 3]);
+        Assert.False(OfficeImageStore.TryCloneFiles(source, destination, new CancellationToken(true)),
+            "canceled copies skip disk work");
+        Assert.False(Directory.Exists(destination), "no output directory");
+        Assert.False(OfficeImageStore.TryCloneFiles(source, destination, remainingBytes: 2),
+            "skip a picture that would overflow the cache");
+        Assert.False(File.Exists(Path.Combine(destination, "a.png")), "no oversized copy");
+        Assert.True(OfficeImageStore.TryCloneFiles(source, destination, remainingBytes: 3),
+            "exact fit is accepted");
+    }
+
+    public void CacheMeasuresRetainedStringsAsUtf16()
+    {
+        var panel = new OfficePanelContent
+        {
+            Html = "abc",
+            Navigation = [new OfficeNavEntry("文", "A")]
+        };
+        Assert.Equal(10L, OfficePanelCache.EstimateTextBytes(panel), "HTML, label and target");
+    }
+
     public override void Setup()
     {
         base.Setup();
@@ -32,6 +57,30 @@ internal class OfficePanelCacheTests : SettingsFixture
     {
         OfficePanelCache.ResetForTests();
         base.Teardown();
+    }
+
+    public void TrimPreservesActiveImagesAndEvictsCachedCopies()
+    {
+        var path = Path.Combine(Root, "active.docx");
+        File.WriteAllText(path, "document");
+        int calls = 0;
+        OfficePanelContent Build(string folder)
+        {
+            calls++;
+            File.WriteAllText(Path.Combine(folder, "img.png"), "picture");
+            return Content(folder);
+        }
+
+        var first = OfficePanelCache.Get(path, Build);
+        try
+        {
+            OfficePanelCache.Clear();
+            Assert.True(File.Exists(Path.Combine(first.ImageFolder, "img.png")), "active images survive");
+            var next = OfficePanelCache.Get(path, Build);
+            try { Assert.Equal(2, calls, "cache rebuilt after trim"); }
+            finally { OfficeImageStore.Cleanup(next.ImageFolder); }
+        }
+        finally { OfficeImageStore.Cleanup(first.ImageFolder); }
     }
 
     public void AnUnchangedDocumentIsParsedOnlyOnce()
@@ -119,6 +168,40 @@ internal class OfficePanelCacheTests : SettingsFixture
             Assert.Equal(2, calls, "the new file version bypasses the old entry");
             Assert.True(first.ImageFolder != second.ImageFolder,
                 "the two versions never share a folder");
+        }
+        finally
+        {
+            OfficeImageStore.Cleanup(first.ImageFolder);
+            OfficeImageStore.Cleanup(second.ImageFolder);
+        }
+    }
+
+    public void AFailedRenderIsNotCached()
+    {
+        var path = Path.Combine(Root, "damaged.docx");
+        File.WriteAllBytes(path, [1, 2, 3]);
+        var calls = 0;
+
+        OfficePanelContent Build(string folder)
+        {
+            calls++;
+            return new OfficePanelContent
+            {
+                Html = "error",
+                ImageFolder = folder,
+                RenderError = new InvalidDataException("damaged package"),
+            };
+        }
+
+        var first = OfficePanelCache.Get(path, Build);
+        var second = OfficePanelCache.Get(path, Build);
+
+        try
+        {
+            Assert.Equal(2, calls,
+                "a damaged-file result is retried instead of reused from the cache");
+            Assert.True(first.RenderError is not null && second.RenderError is not null,
+                "both requests retain the actionable failure");
         }
         finally
         {
@@ -244,6 +327,70 @@ internal class OfficePanelCacheTests : SettingsFixture
         {
             OfficeImageStore.Cleanup(first.ImageFolder);
             OfficeImageStore.Cleanup(second.ImageFolder);
+        }
+    }
+
+    public void CancelingTheLastReaderStopsTheParseAndAllowsRetry()
+    {
+        var path = Path.Combine(Root, "retry.docx");
+        File.WriteAllText(path, "sample");
+        using var request = new CancellationTokenSource();
+        string abandoned = null;
+        try
+        {
+            OfficePanelCache.Get(path, (folder, token) =>
+            {
+                abandoned = folder;
+                request.Cancel();
+                token.ThrowIfCancellationRequested();
+                throw new InvalidOperationException("the parser kept running");
+            }, request.Token);
+            throw new InvalidOperationException("expected cancellation");
+        }
+        catch (OperationCanceledException e)
+        {
+            Assert.True(e.CancellationToken == request.Token, "the owning request receives cancellation");
+        }
+        Assert.False(Directory.Exists(abandoned), "abandoned pictures are removed");
+        var retry = OfficePanelCache.Get(path, Content);
+        OfficeImageStore.Cleanup(retry.ImageFolder);
+    }
+
+    public void CancelingTheFirstPanelKeepsAnotherPanelsPicturesAlive()
+    {
+        var path = Path.Combine(Root, "joined.pptx");
+        File.WriteAllText(path, "sample");
+        using var first = new CancellationTokenSource();
+        using var entered = new ManualResetEventSlim();
+        using var resume = new ManualResetEventSlim();
+        var calls = 0;
+        OfficePanelContent Build(string folder, CancellationToken token)
+        {
+            Interlocked.Increment(ref calls);
+            entered.Set();
+            Assert.True(resume.Wait(TimeSpan.FromSeconds(5)), "release parser");
+            token.ThrowIfCancellationRequested();
+            File.WriteAllText(Path.Combine(folder, "slide.png"), "picture");
+            return Content(folder);
+        }
+
+        var leader = Task.Run(() => OfficePanelCache.Get(path, Build, first.Token), first.Token);
+        Assert.True(entered.Wait(TimeSpan.FromSeconds(2)), "leader entered the parser");
+        var reader = Task.Run(() => OfficePanelCache.Get(path, Build, CancellationToken.None));
+        Assert.True(SpinWait.SpinUntil(() => OfficePanelCache.WaitingCountForTests > 0, 3000), "reader joined");
+        first.Cancel();
+        resume.Set();
+        var result = reader.GetAwaiter().GetResult();
+        try
+        {
+            Assert.True(SpinWait.SpinUntil(() => leader.IsCompleted, 3000) && leader.IsCanceled,
+                "the first request was canceled");
+            Assert.Equal(1, calls, "the second panel reuses the parse");
+            Assert.True(File.Exists(Path.Combine(result.ImageFolder, "slide.png")), "pictures remain readable");
+        }
+        finally
+        {
+            OfficeImageStore.Cleanup(result.ImageFolder);
         }
     }
 

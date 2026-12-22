@@ -16,6 +16,7 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 using ImageMagick;
+using QuickLook.Plugin.ImageViewer.Helpers;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -33,6 +34,7 @@ public partial class MetaProvider
     private readonly object _lock = new();
     private SortedDictionary<string, (string, string)> _cache = []; // [key, [label, value]]
     private Size? _pingSize;
+    private Orientation? _orientation;
 
     private readonly string _path;
 
@@ -111,11 +113,18 @@ public partial class MetaProvider
             if (_pingSize.HasValue)
                 return _pingSize.Value;
 
+            var dimensions = JpegDimensions.Read(_path);
+            if (dimensions != 0)
+            {
+                _pingSize = new Size(dimensions >> 16, dimensions & 0xffff);
+                return _pingSize.Value;
+            }
+
             // v6.1.1: probe with the decoder the panel itself uses (WIC). Magick.NET
             // is a large native library; loading it here just to learn the size cost
             // ~600 ms on the first image of a session (measured: 653 ms inside
             // Prepare for a 1.6 KB PNG). WIC reads the header in a few milliseconds.
-            if (TryGetWicSize(_path, out var wicSize))
+            if (TryGetHeaderSize(_path, out var wicSize))
             {
                 _pingSize = wicSize;
                 return wicSize;
@@ -152,12 +161,12 @@ public partial class MetaProvider
     }
 
     /// <summary>
-    /// Reads only the image header through WIC, the same decoder the panel uses.
+    /// Reads PNG dimensions directly, otherwise probes the first frame through WIC.
     /// <see cref="BitmapCreateOptions.DelayCreation"/> plus
     /// <see cref="BitmapCacheOption.None"/> keep the pixels off the heap; only the
     /// frame's dimensions are touched.
     /// </summary>
-    private static bool TryGetWicSize(string path, out Size size)
+    private static bool TryGetHeaderSize(string path, out Size size)
     {
         size = Size.Empty;
 
@@ -166,6 +175,16 @@ public partial class MetaProvider
             using var stream = new FileStream(
                 path, FileMode.Open, FileAccess.Read,
                 FileShare.ReadWrite | FileShare.Delete);
+            if (Path.GetExtension(path).Equals(".png", StringComparison.OrdinalIgnoreCase))
+            {
+                if (StaticImageIntegrity.TryReadPngSize(stream, out int width, out int height))
+                {
+                    size = new Size(width, height);
+                    return true;
+                }
+                stream.Position = 0;
+            }
+
             var decoder = BitmapDecoder.Create(
                 stream,
                 BitmapCreateOptions.DelayCreation | BitmapCreateOptions.IgnoreColorProfile,
@@ -190,7 +209,9 @@ public partial class MetaProvider
 
     public Orientation GetOrientation()
     {
-        return (Orientation)NativeMethods.GetOrientation(_path);
+        // MetaProvider belongs to one preview. Do not retain orientation across file changes.
+        lock (_lock)
+            return _orientation ??= (Orientation)NativeMethods.GetOrientation(_path);
     }
 }
 

@@ -28,6 +28,12 @@ public class EncodingDetector
 {
     public static Encoding DetectFromBytes(byte[] bytes)
     {
+        // ASCII logs decode identically under UTF-8. Keep the existing detector
+        // for NULs, escape sequences and any non-ASCII content.
+        if (bytes.Length >= 4096 && Ascii.IsValid(bytes)
+            && bytes.AsSpan().IndexOfAny((byte)0, (byte)27) < 0)
+            return Encoding.UTF8;
+
         // v1.2.35: chardet-style detection is O(n) with heavy per-byte work
         // and gets slow on multi-MB files (e.g. package-lock.json). Encoding
         // is uniform across a file, so a bounded head sample is enough to

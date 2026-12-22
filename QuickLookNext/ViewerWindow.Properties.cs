@@ -18,6 +18,7 @@
 using QuickLook.Common.Annotations;
 using QuickLook.Common.Helpers;
 using QuickLook.Common.Plugin;
+using QuickLookNext.Helpers;
 using System;
 using System.ComponentModel;
 using System.Diagnostics;
@@ -109,14 +110,16 @@ public partial class ViewerWindow : INotifyPropertyChanged
                     // preview; during switches the previous content stays on
                     // screen so there is nothing to hide behind it.
                     if (CheckAccess())
-                        busyIndicatorLayer.Visibility = ContextObject.ShowBusyIndicator
-                            ? Visibility.Visible
-                            : Visibility.Collapsed;
+                        ArmBusyIndicatorDelay();
+                    else
+                        Dispatcher.BeginInvoke(new Action(ArmBusyIndicatorDelay));
                     break;
                 }
 
                 if (CheckAccess())
-                    busyIndicatorLayer.Visibility = Visibility.Collapsed;
+                    HideBusyIndicator();
+                else
+                    Dispatcher.BeginInvoke(new Action(HideBusyIndicator));
 
                 // v1.2.14: apply content that was held back until the first
                 // frame decoded (image plugin) - the swap is atomic, so the old
@@ -129,7 +132,8 @@ public partial class ViewerWindow : INotifyPropertyChanged
                 if (ContextObject.DeferResizeUntilReady)
                 {
                     ContextObject.DeferResizeUntilReady = false;
-                    PositionWindow(ComputeWindowSize(clampToDesktop: true));
+                    if (!_warmWindowAwaitingReveal)
+                        PositionWindow(ComputeWindowSize(clampToDesktop: true));
                 }
 
                 // v1.2.14: force the layout synchronously so the just-swapped
@@ -152,6 +156,11 @@ public partial class ViewerWindow : INotifyPropertyChanged
                         fade.Begin(container);
                     }
                 }
+
+                if (CheckAccess())
+                    RevealWarmWindow();
+                else
+                    Dispatcher.BeginInvoke(new Action(RevealWarmWindow));
 
                 // Hidden test hook: record when content actually becomes ready
                 // (spinner dismissed) so benches can measure preview latency.
@@ -219,6 +228,11 @@ public partial class ViewerWindow : INotifyPropertyChanged
                 UpdatePendingContentHost();
                 break;
 
+            case nameof(ContextObject.TitlebarBlurVisibility):
+            case nameof(ContextObject.TitlebarColourVisibility):
+                UpdateCaptionGlass();
+                break;
+
             case nameof(ContextObject.Theme):
                 SwitchTheme(ContextObject.Theme);
                 break;
@@ -244,6 +258,106 @@ public partial class ViewerWindow : INotifyPropertyChanged
             default:
                 break;
         }
+    }
+
+    private Controls.BusyDecorator.SpinIcon _busySpinner;
+    private Controls.GlassLayer.GlassLayer _captionGlass;
+
+    private void UpdateCaptionGlass()
+    {
+        if (!CheckAccess())
+        {
+            Dispatcher.BeginInvoke(new Action(UpdateCaptionGlass));
+            return;
+        }
+
+        if (IsClosedWindow || windowCaptionContainer == null)
+            return;
+
+        var blur = ContextObject.TitlebarBlurVisibility;
+        var overlay = ContextObject.TitlebarColourVisibility;
+        if (!blur && !overlay)
+        {
+            if (_captionGlass != null)
+                _captionGlass.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        if (_captionGlass == null)
+        {
+            // Keep the scrim underneath the glass and caption buttons above it.
+            _captionGlass = new Controls.GlassLayer.GlassLayer { BlurredElement = containerPanel };
+            _captionGlass.SetResourceReference(Controls.GlassLayer.GlassLayer.OverlayColorProperty, "CaptionBackground");
+            windowCaptionContainer.Children.Insert(1, _captionGlass);
+        }
+
+        _captionGlass.GlassVisibility = _captionGlass.NoiseVisibility =
+            blur ? Visibility.Visible : Visibility.Collapsed;
+        _captionGlass.ColorOverlayVisibility = overlay ? Visibility.Visible : Visibility.Collapsed;
+        _captionGlass.Visibility = Visibility.Visible;
+    }
+
+    private void ArmBusyIndicatorDelay()
+    {
+        _busyIndicatorDelayTimer.Stop();
+        if (_busySpinner != null)
+            _busySpinner.Spin = false;
+        busyIndicatorLayer.Visibility = Visibility.Collapsed;
+
+        if (IsClosedWindow ||
+            (!_warmWindowAwaitingReveal &&
+             (!ContextObject.IsBusy || !ContextObject.ShowBusyIndicator)))
+            return;
+
+        _busyIndicatorDelayTimer.Start();
+    }
+
+    private void OnBusyIndicatorDelayElapsed(object sender, EventArgs e)
+    {
+        _busyIndicatorDelayTimer.Stop();
+
+        if (!BusyIndicatorPolicy.ShouldShow(
+                ContextObject.IsBusy,
+                ContextObject.ShowBusyIndicator,
+                BusyIndicatorPolicy.DelayMilliseconds))
+            return;
+
+        if (_busySpinner == null)
+        {
+            _busySpinner = (Controls.BusyDecorator.SpinIcon)Resources["BusySpinner"];
+            busyIndicatorLayer.Children.Add(_busySpinner);
+        }
+        busyIndicatorLayer.Visibility = Visibility.Visible;
+        _busySpinner.Spin = true;
+    }
+
+    private void RevealWarmWindow()
+    {
+        if (!_warmWindowAwaitingReveal || IsClosedWindow)
+            return;
+
+        _warmWindowAwaitingReveal = false;
+        PositionWindow(
+            _customWindowSize != Size.Empty
+                ? _customWindowSize
+                : ComputeWindowSize(clampToDesktop: true));
+        _warmShown = false;
+        Opacity = 1d;
+        if (SettingHelper.Get("HideTopBarByDefault", true, "QuickLookNext"))
+            StartTopBarPolling();
+    }
+
+    private void HideBusyIndicator()
+    {
+        StopBusyIndicatorDelay();
+        if (_busySpinner != null)
+            _busySpinner.Spin = false;
+        busyIndicatorLayer.Visibility = Visibility.Collapsed;
+    }
+
+    private void StopBusyIndicatorDelay()
+    {
+        _busyIndicatorDelayTimer.Stop();
     }
 
     private void UpdatePendingContentHost()

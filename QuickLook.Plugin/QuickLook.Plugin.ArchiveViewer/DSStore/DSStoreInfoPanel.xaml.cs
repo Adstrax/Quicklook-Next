@@ -20,6 +20,7 @@ using QuickLook.Plugin.ArchiveViewer.ArchiveFile;
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
+using System.IO;
 using System.Runtime.CompilerServices;
 using System.Threading.Tasks;
 using System.Windows.Controls;
@@ -91,7 +92,8 @@ public partial class DSStoreInfoPanel : UserControl, IDisposable, INotifyPropert
             {
                 if (_disposed) return;
 
-                fileListView.SetDataContext(root.Children.Keys);
+                fileListView.SetArchiveName(Path.GetFileName(path));
+                fileListView.SetDataContext(root);
                 archiveCount.Content = $"DS_Store, {f}";
                 archiveSizeC.Content = string.Empty;
                 archiveSizeU.Content = string.Empty;
@@ -113,7 +115,7 @@ public partial class DSStoreInfoPanel : UserControl, IDisposable, INotifyPropert
             if (string.IsNullOrEmpty(name)) continue;
             if (!seen.Add(name)) continue;
 
-            _ = new ArchiveFileEntry(name, false, root);
+            _ = new ArchiveFileEntry(name, false, root, name);
         }
     }
 

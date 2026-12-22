@@ -2,6 +2,7 @@
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+             xmlns:helpers="clr-namespace:QuickLook.Common.Helpers;assembly=QuickLook.Common"
              xmlns:imageViewer="clr-namespace:QuickLook.Plugin.ImageViewer;assembly=QuickLook.Plugin.ImageViewer"
              xmlns:local="clr-namespace:QuickLook.Plugin.PDFViewer"
              xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
@@ -26,7 +27,7 @@
         </Grid.ColumnDefinitions>
         <ListBox x:Name="listThumbnails"
                  Grid.Column="0"
-                 Width="180"
+                 Width="{x:Static helpers:DocumentWindowSizing.RailWidth}"
                  HorizontalContentAlignment="Center"
                  Background="Transparent"
                  BorderThickness="0"
@@ -74,7 +75,10 @@
                     </Grid>
                     <DataTemplate.Triggers>
                         <DataTrigger Binding="{Binding RelativeSource={RelativeSource Mode=FindAncestor, AncestorType={x:Type ListBoxItem}}, Path=IsSelected}" Value="True">
-                            <Setter TargetName="bbd" Property="BorderBrush" Value="#DD0027FF" />
+                            <!-- Grow outward so selection never resizes the page image. -->
+                            <Setter TargetName="bbd" Property="BorderBrush" Value="#2385FF" />
+                            <Setter TargetName="bbd" Property="BorderThickness" Value="3" />
+                            <Setter TargetName="bbd" Property="Margin" Value="-2" />
                         </DataTrigger>
                     </DataTemplate.Triggers>
                 </DataTemplate>

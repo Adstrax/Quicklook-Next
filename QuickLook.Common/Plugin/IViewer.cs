@@ -80,3 +80,12 @@ public interface IViewer
     /// </summary>
     public void Cleanup();
 }
+
+/// <summary>
+/// Opt in when Prepare can measure content before the host window is shown.
+/// The host keeps the usual off-screen path if the size is still unknown.
+/// </summary>
+public interface IPreShowLayout
+{
+    bool NeedsMonitorColorProfile { get; }
+}

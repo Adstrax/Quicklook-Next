@@ -33,8 +33,11 @@ using ImageMagick;
 
 namespace QuickLook.Plugin.ImageViewer;
 
-public sealed partial class Plugin : IViewer, IMoreMenu, IPreviewQuiesce
+public sealed partial class Plugin : IViewer, IMoreMenu, IPreviewQuiesce, IPreShowLayout
 {
+    bool IPreShowLayout.NeedsMonitorColorProfile =>
+        SettingHelper.Get("UseColorProfile", false, "QuickLook.Plugin.ImageViewer");
+
     private static readonly HashSet<string> WellKnownExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
         ".apng", ".ari", ".arw", ".avif", ".ani",
@@ -272,6 +275,7 @@ public sealed partial class Plugin : IViewer, IMoreMenu, IPreviewQuiesce
 
     public void Prepare(string path, ContextObject context)
     {
+        context.CenterPreviewOnMonitor = true;
         if (WebHandler.TryPrepare(path, context, out _metaWeb))
             return;
 
@@ -293,10 +297,13 @@ public sealed partial class Plugin : IViewer, IMoreMenu, IPreviewQuiesce
             if (ImageZoom.IsLongImage(size))
                 context.SetPreferredLongImageSizeFit(size, 0.8d);
             else
-                context.SetPreferredSizeFit(size, 0.8d);
+            {
+                context.FitMinimumWindowToContent = true;
+                context.SetPreferredSizeFit(ImageZoom.EnlargeSmallPreview(size), 0.8d);
+            }
         }
         else
-            context.PreferredSize = new Size(800, 600);
+            context.PreferredSize = ContextObject.DefaultPreviewSize;
 
         context.Theme = (Themes)SettingHelper.Get("LastTheme", 1, "QuickLook.Plugin.ImageViewer");
 
@@ -357,6 +364,8 @@ public sealed partial class Plugin : IViewer, IMoreMenu, IPreviewQuiesce
         }
     }
 
+    private static long _nextLargeCollection;
+
     public void Cleanup()
     {
         GC.SuppressFinalize(this);
@@ -372,13 +381,16 @@ public sealed partial class Plugin : IViewer, IMoreMenu, IPreviewQuiesce
         _ipWeb?.Dispose();
         _ipWeb = null;
 
-        // v5.0.5: a capped (very large) image leaves hundreds of MB of managed buffers behind,
-        // so collect them now instead of waiting for the next natural collection. Only in that
-        // case - forcing a collection on every preview close would cost latency for nothing.
+        // A burst of large files can otherwise request a gen-2 collection
+        // at every frame swap. Allow one request per burst, sooner under pressure.
         if (hadLargeDecode)
         {
             _decodeLimited = false;
-            GC.Collect(2, GCCollectionMode.Default, blocking: false, compacting: false);
+            var now = Environment.TickCount64;
+            var next = System.Threading.Volatile.Read(ref _nextLargeCollection);
+            if (now >= next && System.Threading.Interlocked.CompareExchange(ref _nextLargeCollection,
+                    now + (PreviewCaches.IsUnderPressure ? 500 : 3000), next) == next)
+                GC.Collect(2, GCCollectionMode.Default, blocking: false, compacting: false);
         }
     }
 

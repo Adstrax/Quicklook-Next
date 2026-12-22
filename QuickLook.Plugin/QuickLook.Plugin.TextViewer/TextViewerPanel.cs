@@ -42,8 +42,9 @@ using Encoding = System.Text.Encoding;
 
 namespace QuickLook.Plugin.TextViewer;
 
-public partial class TextViewerPanel : TextEditor, IDisposable
+public partial class TextViewerPanel : TextEditor, IDisposable, QuickLook.Common.Plugin.IFullBleedEmbeddedPreview
 {
+    private readonly LatestPreviewRequest _loads = new();
     private bool _disposed;
     // v3.30.0: idempotency guards for re-applying the view when the lazy
     // syntax-definition load finishes after the plain first frame.
@@ -51,10 +52,10 @@ public partial class TextViewerPanel : TextEditor, IDisposable
     private bool _decolorizerAdded;
 
     /// <summary>Maximum number of characters allowed on a single line before it is truncated.</summary>
-    private const int MAX_LINE_LENGTH = 10000;
+    private const int MAX_LINE_LENGTH = TextLines.Limit;
 
     /// <summary>Marker appended at the end of a truncated line to indicate omitted content.</summary>
-    private const string ELLIPSIS = "⁞⁞[TRUNCATED]⁞⁞";
+    private const string ELLIPSIS = TextLines.Marker;
 
     static TextViewerPanel()
     {
@@ -143,6 +144,7 @@ public partial class TextViewerPanel : TextEditor, IDisposable
     public void Dispose()
     {
         _disposed = true;
+        _loads.Invalidate();
     }
 
 
@@ -225,79 +227,6 @@ public partial class TextViewerPanel : TextEditor, IDisposable
     }
 
     /// <summary>
-    /// Pre-processes the raw text on the background thread before handing it to AvalonEdit.
-    /// Any line longer than <see cref="MAX_LINE_LENGTH"/> is hard-truncated: the excess characters are
-    /// replaced with <see cref="ELLIPSIS"/> directly in the string, so the syntax highlighter and
-    /// WPF word-wrap logic never see the original long content.
-    /// </summary>
-    /// <param name="text">The decoded file text. Modified in-place when truncation occurs.</param>
-    /// <returns>
-    /// <see langword="true"/> when at least one line was shortened; used to decide whether to
-    /// install <see cref="TruncatedLineDecolorizer"/>.
-    /// </returns>
-    private static bool TruncateLongLinesInText(ref string text)
-    {
-        // Fast-path: if the whole text is shorter than the limit, no line can exceed it.
-        if (text.Length <= MAX_LINE_LENGTH)
-            return false;
-
-        bool found = false;
-        var sb = new System.Text.StringBuilder(text.Length);
-        int lineStart = 0;
-
-        for (int i = 0; i < text.Length; i++)
-        {
-            char c = text[i];
-            if (c == '\r' || c == '\n')
-            {
-                int lineLen = i - lineStart;
-                if (lineLen > MAX_LINE_LENGTH)
-                {
-                    // Keep only the first (MAX_LINE_LENGTH - ELLIPSIS.Length) chars,
-                    // then append the marker so the total stays at MAX_LINE_LENGTH.
-                    sb.Append(text, lineStart, MAX_LINE_LENGTH - ELLIPSIS.Length);
-                    sb.Append(ELLIPSIS);
-                    found = true;
-                }
-                else
-                {
-                    sb.Append(text, lineStart, lineLen);
-                }
-
-                sb.Append(c);
-                // Consume the LF that follows a CR so we don't double-count it.
-                if (c == '\r' && i + 1 < text.Length && text[i + 1] == '\n')
-                {
-                    i++;
-                    sb.Append('\n');
-                }
-                lineStart = i + 1;
-            }
-        }
-
-        // Handle the last line when there is no trailing newline.
-        if (lineStart < text.Length)
-        {
-            int lineLen = text.Length - lineStart;
-            if (lineLen > MAX_LINE_LENGTH)
-            {
-                sb.Append(text, lineStart, MAX_LINE_LENGTH - ELLIPSIS.Length);
-                sb.Append(ELLIPSIS);
-                found = true;
-            }
-            else
-            {
-                sb.Append(text, lineStart, lineLen);
-            }
-        }
-
-        if (found)
-            text = sb.ToString();
-
-        return found;
-    }
-
-    /// <summary>
     /// Runs after the syntax highlighter to strip all coloring from truncated lines.
     /// A line is considered truncated when its last characters match <see cref="ELLIPSIS"/>.
     /// Resetting the foreground to the editor's base color effectively removes
@@ -327,12 +256,15 @@ public partial class TextViewerPanel : TextEditor, IDisposable
 
     public void LoadFileAsync(string path, ContextObject context)
     {
+        if (_disposed)
+            return;
+        var request = _loads.Begin();
         // v3.30.0: applies (or re-applies, after the lazy syntax-library load)
         // syntax highlighting for the current document. UI thread only; the
         // custom line transformers are added once per panel instance.
         void ApplyHighlighting(string path, string text, string extension, bool disableHighlighting)
         {
-            if (_disposed)
+            if (request.IsCancellationRequested)
                 return;
 
             var highlighting = HighlightingThemeManager.GetHighlightingByExtensionOrDetector(path, extension, text);
@@ -366,60 +298,57 @@ public partial class TextViewerPanel : TextEditor, IDisposable
 
         _ = Task.Run(() =>
         {
-            const int maxLength = 5 * 1024 * 1024;
             const int maxHighlightingLength = (int)(0.5d * 1024 * 1024);
-            var buffer = new MemoryStream();
+            byte[] bytes;
             bool fileTooLong = false;
-
-            // Read file to memory stream
-            if (FormatDetector.Transfer(path, out string transferred))
+            try
             {
-                byte[] bytes = Encoding.UTF8.GetBytes(transferred);
-                buffer.Write(bytes, 0, bytes.Length);
-            }
-            else
-            {
-                using var s = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-                fileTooLong = s.Length > maxLength;
-                while (s.Position < s.Length && buffer.Length < maxLength)
+                if (FormatDetector.Transfer(path, out string transferred))
+                    bytes = Encoding.UTF8.GetBytes(transferred);
+                else
                 {
-                    if (_disposed)
-                        break;
-
-                    var lb = new byte[8192];
-                    var count = s.Read(lb, 0, lb.Length);
-                    buffer.Write(lb, 0, count);
+                    using var stream = new FileStream(path, FileMode.Open, FileAccess.Read,
+                        FileShare.ReadWrite | FileShare.Delete, 1, FileOptions.SequentialScan);
+                    (bytes, fileTooLong) = TextPreviewReader.Read(stream, request);
                 }
             }
-
-            if (_disposed)
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                Dispatcher.BeginInvoke(() =>
+                {
+                    if (request.IsCancellationRequested)
+                        return;
+                    Text = e.Message;
+                    context.IsBusy = false;
+                });
                 return;
+            }
 
-            if (fileTooLong)
-                context.Title += " (0 ~ 5MB)";
-
-            var bufferCopy = buffer.ToArray();
-            buffer.Dispose();
-
-            var encoding = EncodingDetector.DetectFromBytes(bufferCopy);
-            var text = encoding.GetString(bufferCopy);
+            request.ThrowIfCancellationRequested();
+            var disableHighlighting = bytes.Length > maxHighlightingLength;
+            var encoding = EncodingDetector.DetectFromBytes(bytes);
+            request.ThrowIfCancellationRequested();
+            var text = encoding.GetString(bytes);
+            request.ThrowIfCancellationRequested();
 
             // Truncate overly long lines to prevent crashes and lag
-            bool hasLongLines = TruncateLongLinesInText(ref text);
+            bool hasLongLines = TextLines.Truncate(ref text, request);
 
+            request.ThrowIfCancellationRequested();
             var doc = new TextDocument(text);
             doc.SetOwnerThread(Dispatcher.Thread);
 
-            if (_disposed)
+            if (request.IsCancellationRequested)
                 return;
 
             Dispatcher.BeginInvoke(() =>
             {
-                if (_disposed)
+                if (request.IsCancellationRequested)
                     return;
 
+                if (fileTooLong)
+                    context.Title += " (0 ~ 5MB)";
                 var extension = Path.GetExtension(path);
-                var disableHighlighting = bufferCopy.Length > maxHighlightingLength;
 
                 Encoding = encoding;
                 Document = doc;
@@ -457,12 +386,12 @@ public partial class TextViewerPanel : TextEditor, IDisposable
                 {
                     _ = HighlightingThemeManager.EnsureLoadedAsync().ContinueWith(t =>
                     {
-                        if (_disposed || !t.IsCompletedSuccessfully)
+                        if (request.IsCancellationRequested || !t.IsCompletedSuccessfully)
                             return;
 
                         Dispatcher.BeginInvoke(() =>
                         {
-                            if (_disposed)
+                            if (request.IsCancellationRequested)
                                 return;
 
                             ApplyHighlighting(path, text, extension, disableHighlighting);
@@ -470,6 +399,6 @@ public partial class TextViewerPanel : TextEditor, IDisposable
                     }, TaskScheduler.Default);
                 }
             }, DispatcherPriority.Render);
-        });
+        }, request);
     }
 }

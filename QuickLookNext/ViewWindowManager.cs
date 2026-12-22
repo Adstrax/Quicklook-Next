@@ -19,6 +19,7 @@ using QuickLook.Common.Helpers;
 using QuickLook.Common.Plugin;
 using QuickLookNext.Helpers;
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
@@ -34,7 +35,7 @@ public class ViewWindowManager : IDisposable
     private static ViewWindowManager _instance;
 
     private string _invokedPath = string.Empty;
-    private long _previewRequestVersion;
+    private readonly LatestPreviewRequest _requests = new();
     private readonly PreviewSwitchCadence _switchCadence = new();
     private ViewerWindow _viewerWindow;
 
@@ -42,6 +43,7 @@ public class ViewWindowManager : IDisposable
     // see PreviewSession for the measurements behind this.
     private readonly PreviewSession _session = new();
     private readonly object _sessionTimerSync = new();
+    private readonly List<DetachedPreviewSession> _detachedPreviews = [];
 
     // v6.5.1: the idle deadline is a threading timer, not a DispatcherTimer. A
     // DispatcherTimer at Background priority can remain queued indefinitely in a
@@ -72,6 +74,11 @@ public class ViewWindowManager : IDisposable
         // immediately, even if the user does not preview a file first.
         if (Helpers.StartupWarmUp.IsEnabled)
             _session.Started();
+
+        // A released tray process has no active session. Leave XAML, bindings and
+        // window resources unloaded until a valid preview actually needs them.
+        if (StartupWarmUp.IsColdIdle)
+            return;
 
         // v3.40.0 used to build the window here, inside RunListener, so the first
         // preview of a session would never wait for it.
@@ -117,9 +124,10 @@ public class ViewWindowManager : IDisposable
     /// shown - a handle that does not exist cannot be under the cursor.
     /// </summary>
     internal nint PreviewWindowHandle =>
-        _viewerWindow == null || _viewerWindow.IsClosedWindow
+        ActiveDetachedPreview?.WindowHandle ??
+        (_viewerWindow == null || _viewerWindow.IsClosedWindow
             ? IntPtr.Zero
-            : new System.Windows.Interop.WindowInteropHelper(_viewerWindow).Handle;
+            : new System.Windows.Interop.WindowInteropHelper(_viewerWindow).Handle);
 
     private ViewerWindow EnsureViewerWindow()
     {
@@ -134,17 +142,29 @@ public class ViewWindowManager : IDisposable
 
     public void Dispose()
     {
+        _requests.Invalidate();
+        foreach (var preview in _detachedPreviews.ToArray())
+            preview.Dispose();
+        _detachedPreviews.Clear();
+
         StopFocusMonitor();
         StopSessionTimer();
     }
 
     public void RunAndClosePreview()
     {
+        var detached = ActiveDetachedPreview;
+        if (detached != null)
+        {
+            detached.RunAndClose();
+            return;
+        }
+
         if (string.IsNullOrEmpty(_invokedPath))
             return;
 
-        var window = EnsureViewerWindow();
-        if (!window.IsVisible)
+        var window = CurrentViewerWindow;
+        if (window?.IsVisible != true)
             return;
 
         // if the current focus is in Desktop or explorer windows, just close the preview window and leave the task to System.
@@ -166,11 +186,14 @@ public class ViewWindowManager : IDisposable
 
     public void ClosePreview()
     {
+        if (CloseDetachedPreview())
+            return;
+
         if (string.IsNullOrEmpty(_invokedPath))
             return;
 
-        var window = EnsureViewerWindow();
-        if (!window.IsVisible)
+        var window = CurrentViewerWindow;
+        if (window?.IsVisible != true)
             return;
 
         StopFocusMonitor();
@@ -180,7 +203,8 @@ public class ViewWindowManager : IDisposable
 
     public void TogglePreview(string path = null, string options = null)
     {
-        if (string.IsNullOrEmpty(path))
+        var fromShell = string.IsNullOrEmpty(path);
+        if (fromShell)
             path = NativeMethods.QuickLookNext.GetCurrentSelection();
 
         if (!string.IsNullOrEmpty(options))
@@ -194,19 +218,19 @@ public class ViewWindowManager : IDisposable
                 && (string.IsNullOrEmpty(path) || path == _invokedPath);
             if (hasActivePreview)
                 ClosePreview();
-            else
-                InvokePreview(path);
+            else if (!string.IsNullOrEmpty(path))
+                InvokePreviewCore(path, true, fromShell);
         }
     }
 
-    private void RunFocusMonitor()
+    private void RunFocusMonitor(string selection = null)
     {
         // v1.2.14 test hook: automated benches can disable the selection-follow
         // polling (it otherwise reacts to Explorer's current selection).
         if (App.DisableFocusMonitor)
             return;
 
-        FocusMonitor.GetInstance().Start();
+        FocusMonitor.GetInstance().Start(selection);
     }
 
     private void StopFocusMonitor()
@@ -225,8 +249,8 @@ public class ViewWindowManager : IDisposable
 
     public void SwitchPreview(string path = null)
     {
-        var window = EnsureViewerWindow();
-        if (!window.IsVisible)
+        var window = CurrentViewerWindow;
+        if (window?.IsVisible != true)
             return;
 
         if (string.IsNullOrEmpty(path))
@@ -284,16 +308,18 @@ public class ViewWindowManager : IDisposable
         InvokePreviewCore(path, coalesceSelectionBurst: true);
     }
 
-    private void InvokePreviewCore(string path, bool coalesceSelectionBurst)
+    private void InvokePreviewCore(string path, bool coalesceSelectionBurst, bool fromShell = false)
     {
         if (string.IsNullOrEmpty(path))
+        {
+            fromShell = true;
             path = NativeMethods.QuickLookNext.GetCurrentSelection();
+        }
 
         if (string.IsNullOrEmpty(path))
             return;
 
-        var window = EnsureViewerWindow();
-        if (window.IsVisible && path == _invokedPath)
+        if (CurrentViewerWindow?.IsVisible == true && path == _invokedPath)
             return;
 
         var isDirectory = Directory.Exists(path);
@@ -307,27 +333,36 @@ public class ViewWindowManager : IDisposable
 
         // v6.1.1: a real preview is the work that matters; the background warm-up
         // must not queue a panel build in front of it (see PreviewWarmUp).
+        Helpers.PreviewIdle.Shared.PreviewRequested();
         Helpers.PreviewWarmUp.NotePreviewRequested();
         App.RecordPreviewPhase("request", path);
 
+        // Only a cold first request has no window and no switch delay. Begin the
+        // cancellable scan now, then build XAML on this dispatcher in parallel.
+        var cold = StartupWarmUp.IsColdIdle && CurrentViewerWindow == null;
+        var request = cold ? _requests.Begin() : default;
+        var earlyMatch = cold
+            ? PluginManager.GetInstance().FindMatchAsync(path, request, overlapWindowCreation: true)
+            : null;
+        var window = EnsureViewerWindow();
         var switching = window.IsVisible && !string.IsNullOrEmpty(_invokedPath);
+        var settleDelayMs = switching && coalesceSelectionBurst
+            ? _switchCadence.GetDelayMs(Environment.TickCount64, window.HasReadyPreview(_invokedPath))
+            : 0;
         if (switching)
             window.QuiescePreview();
 
-        var settleDelayMs = switching && coalesceSelectionBurst
-            ? _switchCadence.GetDelayMs(Environment.TickCount64)
-            : 0;
-
         _invokedPath = path;
-        var requestVersion = ++_previewRequestVersion;
+        if (!cold)
+            request = _requests.Begin();
 
-        RunFocusMonitor();
+        RunFocusMonitor(fromShell ? path : null);
 
         // v3.31.0: matching can mean loading plugin assemblies (the first
         // preview of a format handled by a rarely-used built-in). FindMatchAsync
         // moves that work to the thread pool; the common case still completes
         // synchronously, so nothing about a normal preview changes.
-        _ = BeginShowAsync(path, requestVersion, settleDelayMs);
+        _ = BeginShowAsync(path, request, settleDelayMs, earlyMatch);
     }
 
     /// <summary>
@@ -335,40 +370,38 @@ public class ViewWindowManager : IDisposable
     /// preview. A request that was superseded while the plugin search ran is
     /// dropped, and a failing search is reported like a failing plugin.
     /// </summary>
-    private async Task BeginShowAsync(string path, long requestVersion, int settleDelayMs = 0)
+    private async Task BeginShowAsync(string path, CancellationToken request, int settleDelayMs = 0,
+        Task<IViewer> earlyMatch = null)
     {
-        if (settleDelayMs > 0)
-        {
-            // Let a burst finish before paying for plugin matching and Prepare. A newer request
-            // bumps the version, so this one returns below without loading its intermediate file.
-            await Task.Delay(settleDelayMs).ConfigureAwait(true);
-
-            if (requestVersion != _previewRequestVersion || _invokedPath != path)
-                return;
-        }
-
         IViewer matchedPlugin;
-
         try
         {
-            matchedPlugin = await PluginManager.GetInstance().FindMatchAsync(path).ConfigureAwait(true);
+            if (settleDelayMs > 0)
+                await Task.Delay(settleDelayMs, request).ConfigureAwait(true);
+
+            matchedPlugin = await (earlyMatch ?? PluginManager.GetInstance().FindMatchAsync(path, request))
+                .ConfigureAwait(true);
+        }
+        catch (OperationCanceledException) when (request.IsCancellationRequested)
+        {
+            return;
         }
         catch (Exception e)
         {
             ProcessHelper.WriteLog(e.ToString());
-            CurrentPluginFailed(path, ExceptionDispatchInfo.Capture(e), requestVersion);
+            CurrentPluginFailed(path, ExceptionDispatchInfo.Capture(e), request);
             return;
         }
 
         // A newer preview request (or a close) superseded this one while the
         // search was running on the thread pool.
-        if (requestVersion != _previewRequestVersion || _invokedPath != path)
+        if (!_requests.IsCurrent(request) || _invokedPath != path)
             return;
 
         App.RecordPreviewPhase("matched", path);
         try
         {
-            BeginShowNewWindow(path, matchedPlugin, requestVersion);
+            BeginShowNewWindow(path, matchedPlugin, request);
         }
         catch (Exception e)
         {
@@ -380,7 +413,7 @@ public class ViewWindowManager : IDisposable
             ProcessHelper.WriteLog(e.ToString());
             try
             {
-                CurrentPluginFailed(path, ExceptionDispatchInfo.Capture(e), requestVersion);
+                CurrentPluginFailed(path, ExceptionDispatchInfo.Capture(e), request);
             }
             catch (Exception fallback)
             {
@@ -424,8 +457,8 @@ public class ViewWindowManager : IDisposable
             pluginManager.EnsurePluginReady(matchedPlugin);
             EnsureViewerWindow().QuiescePreview();
             _invokedPath = path;
-            var requestVersion = ++_previewRequestVersion;
-            BeginShowNewWindow(path, matchedPlugin, requestVersion);
+            var request = _requests.Begin();
+            BeginShowNewWindow(path, matchedPlugin, request);
         }
     }
 
@@ -442,31 +475,79 @@ public class ViewWindowManager : IDisposable
         return new EmbeddedPreviewSession(path, source);
     }
 
+    /// <summary>
+    /// Creates a complete preview window beside the current one. ArchiveViewer
+    /// uses this for extracted entries so the nested preview keeps the normal
+    /// WCA backdrop, content sizing and window controls.
+    /// </summary>
+    public IDetachedPreviewSession CreateDetachedPreview(object owner, object source = null)
+    {
+        if (owner is not System.Windows.Window ownerWindow)
+            return null;
+
+        var session = new DetachedPreviewSession(ownerWindow, source, this);
+        _detachedPreviews.Add(session);
+        return session;
+    }
+
+    internal void UnregisterDetachedPreview(DetachedPreviewSession session)
+    {
+        _detachedPreviews.Remove(session);
+    }
+
+    private DetachedPreviewSession ActiveDetachedPreview =>
+        _detachedPreviews.LastOrDefault(preview => preview.IsVisible);
+
+    private bool CloseDetachedPreview()
+    {
+        var preview = ActiveDetachedPreview;
+        if (preview == null)
+            return false;
+
+        preview.Close();
+        return true;
+    }
+
     public void ReloadPreview()
     {
-        var window = EnsureViewerWindow();
-        if (!window.IsVisible || string.IsNullOrEmpty(_invokedPath))
+        var detached = ActiveDetachedPreview;
+        if (detached != null)
+        {
+            Helpers.PreviewWarmUp.NotePreviewRequested();
+            _ = detached.ReloadAsync();
+            return;
+        }
+
+        var window = CurrentViewerWindow;
+        if (window?.IsVisible != true || string.IsNullOrEmpty(_invokedPath))
             return;
 
         Helpers.PreviewWarmUp.NotePreviewRequested();
 
         window.QuiescePreview();
-        var requestVersion = ++_previewRequestVersion;
-        _ = BeginShowAsync(_invokedPath, requestVersion);
+        var request = _requests.Begin();
+        _ = BeginShowAsync(_invokedPath, request);
     }
 
     public void ToggleFullscreen()
     {
-        var window = EnsureViewerWindow();
-        if (!window.IsVisible)
+        var detached = ActiveDetachedPreview;
+        if (detached != null)
+        {
+            detached.ToggleFullscreen();
+            return;
+        }
+
+        var window = CurrentViewerWindow;
+        if (window?.IsVisible != true)
             return;
 
         window.ToggleFullscreen();
     }
 
-    private void BeginShowNewWindow(string path, IViewer matchedPlugin, long requestVersion)
+    private void BeginShowNewWindow(string path, IViewer matchedPlugin, CancellationToken request)
     {
-        if (requestVersion != _previewRequestVersion || _invokedPath != path)
+        if (!_requests.IsCurrent(request) || _invokedPath != path)
             return;
 
         // This is the last authoritative "show" point, including the default-plugin
@@ -483,6 +564,7 @@ public class ViewWindowManager : IDisposable
         if (Helpers.StartupWarmUp.IsColdIdle)
         {
             Helpers.StartupWarmUp.SetColdIdle(false);
+            (App.Current as App)?.ScheduleMessageBoxPatch();
             ProcessHelper.WriteLog("Low memory mode: preview started a new warm session");
         }
 
@@ -503,13 +585,14 @@ public class ViewWindowManager : IDisposable
 
         EnsureViewerWindow().UnloadPlugin();
 
+        PreviewWarmUp.NoteFamily(matchedPlugin.GetType().Assembly.GetName().Name);
         _viewerWindow.BeginShow(matchedPlugin, path,
-            (failedPath, exception) => CurrentPluginFailed(failedPath, exception, requestVersion));
+            (failedPath, exception) => CurrentPluginFailed(failedPath, exception, request));
     }
 
-    private void CurrentPluginFailed(string path, ExceptionDispatchInfo e, long requestVersion)
+    private void CurrentPluginFailed(string path, ExceptionDispatchInfo e, CancellationToken request)
     {
-        if (requestVersion != _previewRequestVersion || _invokedPath != path)
+        if (!_requests.IsCurrent(request) || _invokedPath != path)
             return;
 
         var plugin = _viewerWindow.Plugin?.GetType();
@@ -526,7 +609,7 @@ public class ViewWindowManager : IDisposable
         if (plugin != PluginManager.GetInstance().DefaultPlugin.GetType())
         {
             _invokedPath = path;
-            BeginShowNewWindow(path, PluginManager.GetInstance().DefaultPlugin, requestVersion);
+            BeginShowNewWindow(path, PluginManager.GetInstance().DefaultPlugin, _requests.Begin());
         }
         else
             e.Throw();
@@ -534,6 +617,7 @@ public class ViewWindowManager : IDisposable
 
 private void InitNewViewerWindow()
 {
+    App.RecordStartupPhase("before-viewer-window-ctor");
     _viewerWindow = new ViewerWindow();
     App.RecordStartupPhase("after-viewer-window-ctor");
     _viewerWindow.Closed += (sender, e) =>
@@ -550,6 +634,7 @@ private void InitNewViewerWindow()
         // toggle state must be tracked via _invokedPath; reset it when the
         // window closes so the next Space reopens the preview instead of
         // "closing" the off-screen warm window again.
+        _requests.Invalidate();
         _invokedPath = string.Empty;
         StopFocusMonitor();
 

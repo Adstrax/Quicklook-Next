@@ -29,7 +29,7 @@ using System.Windows;
 
 namespace QuickLook.Plugin.ArchiveViewer;
 
-public sealed partial class Plugin : IViewer, IMoreMenu
+public sealed partial class Plugin : IViewer, IMoreMenu, IPreviewQuiesce
 {
     private static readonly string[] _extensions =
     [
@@ -155,6 +155,12 @@ public sealed partial class Plugin : IViewer, IMoreMenu
         context.Title = $"{Path.GetFileName(path)}";
 
         context.IsBusy = false;
+    }
+
+    public void Quiesce()
+    {
+        if (_panel is ArchiveInfoPanel archive)
+            archive.Quiesce();
     }
 
     public void Cleanup()

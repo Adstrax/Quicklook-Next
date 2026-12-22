@@ -33,29 +33,44 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
-using System.Windows.Controls.Primitives;
+using System.Windows.Threading;
 
 namespace QuickLook.Plugin.ArchiveViewer.ArchiveFile;
 
 public partial class ArchiveInfoPanel : UserControl, IDisposable, INotifyPropertyChanged
 {
-    private const string SplitRatioSetting = "ArchiveFileListRatio";
     private const string SettingsDomain = "QuickLook.Plugin.ArchiveViewer";
+    private static readonly TimeSpan SelectionPreviewDelay = TimeSpan.FromMilliseconds(50);
 
-    private readonly Dictionary<string, ArchiveFileEntry> _fileEntries = [];
+    private readonly Dictionary<string, ArchiveFileEntry> _fileEntries =
+        new(StringComparer.OrdinalIgnoreCase);
+    private readonly ArchiveEntryPreviewCache _embeddedPreviewCache = new();
     private readonly string _archivePath;
     private readonly string _translationsPath;
-    private bool _disposed;
+    private volatile bool _disposed;
+    private CancellationTokenSource _archiveLoadCancellation;
     private double _loadPercent;
     private int _previewVersion;
     private CancellationTokenSource _previewCancellation;
-    private IEmbeddedPreviewSession _previewSession;
+    private IDetachedPreviewSession _detachedPreview;
+    private string _detachedPreviewTitle;
     private string _temporaryDirectory;
+    private readonly DispatcherTimer _selectionPreviewTimer;
+    private IEmbeddedPreviewSession _embeddedPreview;
+    private CancellationTokenSource _embeddedPreviewCancellation;
+    private string _embeddedPreviewTitle;
+    private ArchiveFileEntry _pendingSelectionPreview;
+    private int _embeddedPreviewVersion;
     private ulong _totalZippedSize;
     private string _type;
 
     public ArchiveInfoPanel(string path)
     {
+        _selectionPreviewTimer = new DispatcherTimer(DispatcherPriority.Background)
+        {
+            Interval = SelectionPreviewDelay
+        };
+
         InitializeComponent();
         _archivePath = path;
         _translationsPath = Path.Combine(
@@ -66,9 +81,11 @@ public partial class ArchiveInfoPanel : UserControl, IDisposable, INotifyPropert
         // design-time only
         Resources.MergedDictionaries.Clear();
 
-        fileListView.FileSelected += FileListView_FileSelected;
-        SetPreviewMessage(Translate("ArchivePreview_SelectFile", "Select a file in the archive to preview it."));
-        Loaded += ArchiveInfoPanel_Loaded;
+        fileListView.SetArchiveName(Path.GetFileName(path));
+        fileListView.PreviewRequested += FileListView_PreviewRequested;
+        fileListView.SelectionPreviewRequested += FileListView_SelectionPreviewRequested;
+        _selectionPreviewTimer.Tick += SelectionPreviewTimer_Tick;
+        lblLoading.Text = Translate("ArchivePreview_LoadingArchive", "Loading archive ...");
 
         BeginLoadArchive(path);
     }
@@ -84,73 +101,298 @@ public partial class ArchiveInfoPanel : UserControl, IDisposable, INotifyPropert
         }
     }
 
+    internal void Quiesce()
+    {
+        if (_disposed)
+            return;
+
+        _disposed = true;
+        _selectionPreviewTimer.Stop();
+        _pendingSelectionPreview = null;
+        var archiveLoad = Interlocked.Exchange(ref _archiveLoadCancellation, null);
+        if (archiveLoad != null)
+        {
+            archiveLoad.Cancel();
+            archiveLoad.Dispose();
+        }
+        CancelPendingEmbeddedPreview();
+        StopCurrentPreview(deleteTemporary: false);
+        if (_embeddedPreview is IPreviewQuiesce active)
+            active.Quiesce();
+    }
+
     public void Dispose()
     {
         GC.SuppressFinalize(this);
+        Quiesce();
 
-        _disposed = true;
-
-        Loaded -= ArchiveInfoPanel_Loaded;
-        fileListView.FileSelected -= FileListView_FileSelected;
+        fileListView.PreviewRequested -= FileListView_PreviewRequested;
+        fileListView.SelectionPreviewRequested -= FileListView_SelectionPreviewRequested;
+        _selectionPreviewTimer.Stop();
+        _selectionPreviewTimer.Tick -= SelectionPreviewTimer_Tick;
+        StopEmbeddedPreview();
+        _embeddedPreviewCache.Dispose();
+        if (_detachedPreview != null)
+        {
+            _detachedPreview.Closed -= DetachedPreview_Closed;
+            _detachedPreview.Failed -= DetachedPreview_Failed;
+            _detachedPreview.Dispose();
+            _detachedPreview = null;
+        }
         StopCurrentPreview();
         fileListView.Dispose();
     }
 
     public event PropertyChangedEventHandler PropertyChanged;
 
-    private async void FileListView_FileSelected(object sender, ArchiveFileSelectedEventArgs e)
+    private void FileListView_PreviewRequested(object sender, ArchiveFileSelectedEventArgs e)
     {
-        var entry = e.Entry;
-        if (_disposed)
+        if (_disposed || e.Entry is not { IsFolder: false })
             return;
 
-        if (entry == null || entry.IsFolder)
+        _selectionPreviewTimer.Stop();
+        _pendingSelectionPreview = null;
+        _ = PreviewEntryAsync(e.Entry);
+    }
+
+    private void FileListView_SelectionPreviewRequested(
+        object sender,
+        ArchiveFileSelectedEventArgs e)
+    {
+        if (_disposed || e.Entry is not { IsFolder: false })
+            return;
+
+        _pendingSelectionPreview = e.Entry;
+        _selectionPreviewTimer.Stop();
+        CancelPendingEmbeddedPreview();
+        fileListView.ShowPreviewStatus(
+            e.Entry.Name,
+            Translate("ArchivePreview_Loading", "Preparing preview ..."),
+            showProgress: true);
+        _selectionPreviewTimer.Start();
+    }
+
+    private void SelectionPreviewTimer_Tick(object sender, EventArgs e)
+    {
+        _selectionPreviewTimer.Stop();
+        var entry = _pendingSelectionPreview;
+        _pendingSelectionPreview = null;
+        if (entry != null)
+            _ = PreviewSelectionAsync(entry);
+    }
+
+    private async Task PreviewSelectionAsync(ArchiveFileEntry entry)
+    {
+        if (entry.Encrypted)
         {
-            StopCurrentPreview();
-            previewTitle.Text = entry?.Name ?? string.Empty;
-            SetPreviewMessage(Translate(
-                "ArchivePreview_SelectFile",
-                "Select a file in the archive to preview it."));
+            fileListView.ShowPreviewStatus(
+                entry.Name,
+                Translate(
+                    "ArchivePreview_Encrypted",
+                    "Encrypted files cannot be previewed yet."),
+                showProgress: false);
             return;
         }
 
-        await PreviewEntryAsync(entry);
+        if (entry.Size > ArchiveEntryExtractor.MaxPreviewBytes)
+        {
+            fileListView.ShowPreviewStatus(
+                entry.Name,
+                Translate(
+                    "ArchivePreview_TooLarge",
+                    "This file is larger than 512 MB and was not extracted."),
+                showProgress: false);
+            return;
+        }
+
+        var version = ++_embeddedPreviewVersion;
+        var cancellation = new CancellationTokenSource();
+        _embeddedPreviewCancellation = cancellation;
+        _embeddedPreviewTitle = entry.Name;
+        fileListView.ShowPreviewStatus(
+            entry.Name,
+            Translate("ArchivePreview_Loading", "Preparing preview ..."),
+            showProgress: true);
+
+        ExtractedArchiveEntry extracted = null;
+        try
+        {
+            extracted = await Task.Run(() =>
+                GetOrExtractEmbeddedEntry(entry, cancellation.Token));
+
+            if (_disposed || version != _embeddedPreviewVersion ||
+                !ReferenceEquals(_embeddedPreviewCancellation, cancellation))
+            {
+                return;
+            }
+
+            var session = PluginHelper.CreateEmbeddedPreview(
+                extracted.FilePath,
+                fileListView);
+            if (session == null)
+            {
+                fileListView.ShowPreviewStatus(
+                    entry.Name,
+                    Translate(
+                        "ArchivePreview_Failed",
+                        "Preview failed. See the diagnostic log for more details."),
+                    showProgress: false);
+                return;
+            }
+
+            using (cancellation.Token.Register(session.Dispose))
+                await session.StartAsync();
+
+            if (_disposed || version != _embeddedPreviewVersion ||
+                !ReferenceEquals(_embeddedPreviewCancellation, cancellation))
+            {
+                session.Dispose();
+                return;
+            }
+
+            SwapEmbeddedPreview(session, entry.Name);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            var failure = ArchivePreviewFailureClassifier.Classify(ex);
+            if (failure is not (ArchivePreviewFailure.Encrypted or ArchivePreviewFailure.TooLarge))
+                ProcessHelper.WriteLog(ex.ToString());
+
+            if (version == _embeddedPreviewVersion && !_disposed)
+            {
+                fileListView.ShowPreviewStatus(
+                    entry.Name,
+                    GetFailureMessage(failure),
+                    showProgress: false);
+            }
+        }
+        finally
+        {
+            if (ReferenceEquals(_embeddedPreviewCancellation, cancellation))
+                _embeddedPreviewCancellation = null;
+
+            cancellation.Dispose();
+        }
     }
 
-    private void ArchiveInfoPanel_Loaded(object sender, RoutedEventArgs e)
+    private void EmbeddedPreview_Changed(object sender, EventArgs e)
     {
-        ApplySplitRatio(SettingHelper.Get(
-            SplitRatioSetting,
-            ArchiveSplitLayout.DefaultRatio,
-            SettingsDomain));
+        if (!_disposed && ReferenceEquals(sender, _embeddedPreview))
+            UpdateEmbeddedPreview();
     }
 
-    private void ArchiveSplitter_DragCompleted(object sender, DragCompletedEventArgs e)
+    private ExtractedArchiveEntry GetOrExtractEmbeddedEntry(
+        ArchiveFileEntry entry,
+        CancellationToken cancellationToken)
     {
-        var ratio = ArchiveSplitLayout.RatioFromWidths(
-            fileListColumn.ActualWidth,
-            previewColumn.ActualWidth);
-        ApplySplitRatio(ratio);
-        SettingHelper.Set(SplitRatioSetting, ratio, SettingsDomain);
+        if (_embeddedPreviewCache.TryGet(
+            _archivePath,
+            entry.ArchivePath,
+            entry.Size,
+            out var cached))
+        {
+            return cached;
+        }
+
+        var extracted = ArchiveEntryExtractor.Extract(
+            _archivePath,
+            entry.ArchivePath,
+            entry.Size,
+            cancellationToken);
+
+        if (!_embeddedPreviewCache.TryAdd(
+            _archivePath,
+            entry.ArchivePath,
+            entry.Size,
+            extracted))
+        {
+            ArchiveEntryExtractor.DeleteDirectoryWhenUnused(
+                extracted.TemporaryDirectory);
+        }
+
+        return extracted;
     }
 
-    private void ApplySplitRatio(double ratio)
+    private void SwapEmbeddedPreview(
+        IEmbeddedPreviewSession session,
+        string title)
     {
-        var normalized = ArchiveSplitLayout.Normalize(ratio);
-        fileListColumn.Width = new GridLength(normalized, GridUnitType.Star);
-        previewColumn.Width = new GridLength(1 - normalized, GridUnitType.Star);
+        var previous = _embeddedPreview;
+        _embeddedPreview = session;
+        _embeddedPreviewTitle = title;
+        session.Changed += EmbeddedPreview_Changed;
+        UpdateEmbeddedPreview();
+
+        if (previous != null)
+        {
+            previous.Changed -= EmbeddedPreview_Changed;
+            previous.Dispose();
+        }
+    }
+
+    private void UpdateEmbeddedPreview()
+    {
+        var session = _embeddedPreview;
+        if (session == null || _disposed)
+            return;
+
+        if (!string.IsNullOrEmpty(session.Error))
+        {
+            fileListView.ShowPreviewStatus(
+                _embeddedPreviewTitle,
+                GetFailureMessage(ArchivePreviewFailure.Other),
+                showProgress: false);
+            return;
+        }
+
+        if (session.ViewerContent != null)
+        {
+            fileListView.ShowPreviewContent(
+                _embeddedPreviewTitle,
+                session.ViewerContent);
+            return;
+        }
+
+        fileListView.ShowPreviewStatus(
+            _embeddedPreviewTitle,
+            session.IsBusy
+                ? Translate("ArchivePreview_Loading", "Preparing preview ...")
+                : Translate(
+                    "No preview is available for this file.",
+                    "此文件暂无可用的内容预览。"),
+            session.IsBusy);
+    }
+
+    private void CancelPendingEmbeddedPreview()
+    {
+        ++_embeddedPreviewVersion;
+
+        var cancellation = _embeddedPreviewCancellation;
+        _embeddedPreviewCancellation = null;
+        cancellation?.Cancel();
+    }
+
+    private void StopEmbeddedPreview()
+    {
+        CancelPendingEmbeddedPreview();
+
+        var session = _embeddedPreview;
+        _embeddedPreview = null;
+        if (session != null)
+        {
+            session.Changed -= EmbeddedPreview_Changed;
+            session.Dispose();
+        }
     }
 
     private async Task PreviewEntryAsync(ArchiveFileEntry entry)
     {
-        StopCurrentPreview();
-        var version = _previewVersion;
-
-        previewTitle.Text = entry.Name;
-
         if (entry.Encrypted)
         {
-            SetPreviewMessage(Translate(
+            ShowPreviewMessage(entry.Name, Translate(
                 "ArchivePreview_Encrypted",
                 "Encrypted files cannot be previewed yet."));
             return;
@@ -158,17 +400,16 @@ public partial class ArchiveInfoPanel : UserControl, IDisposable, INotifyPropert
 
         if (entry.Size > ArchiveEntryExtractor.MaxPreviewBytes)
         {
-            SetPreviewMessage(Translate(
+            ShowPreviewMessage(entry.Name, Translate(
                 "ArchivePreview_TooLarge",
                 "This file is larger than 512 MB and was not extracted."));
             return;
         }
 
+        StopCurrentPreview(deleteTemporary: false);
+        var version = ++_previewVersion;
         var cancellation = new CancellationTokenSource();
         _previewCancellation = cancellation;
-        SetPreviewMessage(
-            Translate("ArchivePreview_Loading", "Preparing preview ..."),
-            showProgress: true);
 
         ExtractedArchiveEntry extracted = null;
         try
@@ -186,56 +427,59 @@ public partial class ArchiveInfoPanel : UserControl, IDisposable, INotifyPropert
                 return;
             }
 
+            var previousTemporaryDirectory = _temporaryDirectory;
             _temporaryDirectory = extracted.TemporaryDirectory;
-
-            var session = PluginHelper.CreateEmbeddedPreview(extracted.FilePath, this);
-            if (session == null)
+            var preview = EnsureDetachedPreview();
+            if (preview == null)
             {
-                SetPreviewMessage(Translate(
-                    "ArchivePreview_Unavailable",
-                    "No preview is available for this file."));
+                _temporaryDirectory = previousTemporaryDirectory;
+                ArchiveEntryExtractor.DeleteDirectoryWhenUnused(
+                    extracted.TemporaryDirectory);
+                ShowPreviewMessage(entry.Name, Translate(
+                    "ArchivePreview_Failed",
+                    "Preview failed. See the diagnostic log for more details."));
                 return;
             }
 
-            _previewSession = session;
-            session.Changed += PreviewSession_Changed;
-            await session.StartAsync();
+            try
+            {
+                _detachedPreviewTitle = entry.Name;
+                await preview.ShowAsync(extracted.FilePath);
+                ArchiveEntryExtractor.DeleteDirectoryWhenUnused(
+                    previousTemporaryDirectory);
+            }
+            catch (Exception ex)
+            {
+                ProcessHelper.WriteLog(ex.ToString());
+                if (version == _previewVersion &&
+                    ReferenceEquals(_temporaryDirectory, extracted.TemporaryDirectory))
+                {
+                    _temporaryDirectory = previousTemporaryDirectory;
+                }
 
-            if (!_disposed && ReferenceEquals(_previewSession, session))
-                UpdatePreviewFromSession();
+                ArchiveEntryExtractor.DeleteDirectoryWhenUnused(
+                    extracted.TemporaryDirectory);
+                if (version == _previewVersion)
+                {
+                    ShowPreviewMessage(entry.Name, Translate(
+                        "ArchivePreview_Failed",
+                        "Preview failed. See the diagnostic log for more details."));
+                }
+            }
         }
         catch (OperationCanceledException)
         {
             if (extracted != null)
                 ArchiveEntryExtractor.TryDeleteDirectory(extracted.TemporaryDirectory);
         }
-        catch (ArchiveEntryTooLargeException)
-        {
-            if (version == _previewVersion)
-            {
-                SetPreviewMessage(Translate(
-                    "ArchivePreview_TooLarge",
-                    "This file is larger than 512 MB and was not extracted."));
-            }
-        }
-        catch (UnauthorizedAccessException)
-        {
-            if (version == _previewVersion)
-            {
-                SetPreviewMessage(Translate(
-                    "ArchivePreview_Encrypted",
-                    "Encrypted files cannot be previewed yet."));
-            }
-        }
         catch (Exception ex)
         {
-            ProcessHelper.WriteLog(ex.ToString());
+            var failure = ArchivePreviewFailureClassifier.Classify(ex);
+            if (failure is not (ArchivePreviewFailure.Encrypted or ArchivePreviewFailure.TooLarge))
+                ProcessHelper.WriteLog(ex.ToString());
+
             if (version == _previewVersion)
-            {
-                SetPreviewMessage(Translate(
-                    "ArchivePreview_Failed",
-                    "Preview failed. See the diagnostic log for more details."));
-            }
+                ShowPreviewMessage(entry.Name, GetFailureMessage(failure));
         }
         finally
         {
@@ -246,97 +490,75 @@ public partial class ArchiveInfoPanel : UserControl, IDisposable, INotifyPropert
         }
     }
 
-    private void PreviewSession_Changed(object sender, EventArgs e)
-    {
-        if (!_disposed && ReferenceEquals(sender, _previewSession))
-            UpdatePreviewFromSession();
-    }
-
-    private void UpdatePreviewFromSession()
-    {
-        var session = _previewSession;
-        if (session == null)
-            return;
-
-        if (!string.IsNullOrEmpty(session.Error))
-        {
-            SetPreviewMessage(Translate(
-                "ArchivePreview_Failed",
-                "Preview failed. See the diagnostic log for more details."));
-            return;
-        }
-
-        if (session.ViewerContent != null)
-        {
-            previewContent.Content = session.ViewerContent;
-            return;
-        }
-
-        if (session.IsBusy)
-            SetPreviewMessage(
-                Translate("ArchivePreview_Loading", "Preparing preview ..."),
-                showProgress: true);
-        else
-            SetPreviewMessage(Translate(
-                "ArchivePreview_Unavailable",
-                "No preview is available for this file."));
-    }
-
-    private void StopCurrentPreview()
+    private void StopCurrentPreview(bool deleteTemporary = true)
     {
         _previewVersion++;
 
         var cancellation = _previewCancellation;
         _previewCancellation = null;
         cancellation?.Cancel();
-        cancellation?.Dispose();
 
-        var session = _previewSession;
-        _previewSession = null;
-        if (session != null)
-        {
-            session.Changed -= PreviewSession_Changed;
-            session.Dispose();
-        }
+        if (deleteTemporary)
+            DeleteCurrentTemporaryDirectory();
+    }
 
-        previewContent.Content = null;
-
+    private void DeleteCurrentTemporaryDirectory()
+    {
         var temporaryDirectory = _temporaryDirectory;
         _temporaryDirectory = null;
         ArchiveEntryExtractor.DeleteDirectoryWhenUnused(temporaryDirectory);
     }
 
-    private void SetPreviewMessage(string message, bool showProgress = false)
+    private IDetachedPreviewSession EnsureDetachedPreview()
     {
-        var panel = new StackPanel
-        {
-            HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center,
-            MaxWidth = 320,
-        };
+        if (_detachedPreview != null)
+            return _detachedPreview;
 
-        if (showProgress)
+        var owner = Window.GetWindow(this);
+        if (owner == null)
+            return null;
+
+        _detachedPreview = PluginHelper.CreateDetachedPreview(owner, this);
+        if (_detachedPreview != null)
         {
-            panel.Children.Add(new ProgressBar
-            {
-                Width = 130,
-                Height = 4,
-                Margin = new Thickness(0, 0, 0, 14),
-                IsIndeterminate = true,
-            });
+            _detachedPreview.Closed += DetachedPreview_Closed;
+            _detachedPreview.Failed += DetachedPreview_Failed;
         }
 
-        var text = new TextBlock
-        {
-            Text = message,
-            TextWrapping = TextWrapping.Wrap,
-            TextAlignment = TextAlignment.Center,
-            FontSize = 13,
-        };
-        text.SetResourceReference(TextBlock.ForegroundProperty, "WindowTextForegroundAlternative");
-        panel.Children.Add(text);
+        return _detachedPreview;
+    }
 
-        previewContent.Content = panel;
+    private void DetachedPreview_Closed(object sender, EventArgs e)
+    {
+        if (!ReferenceEquals(sender, _detachedPreview))
+            return;
+
+        _detachedPreview.Closed -= DetachedPreview_Closed;
+        _detachedPreview.Failed -= DetachedPreview_Failed;
+        _detachedPreview = null;
+        _detachedPreviewTitle = null;
+        DeleteCurrentTemporaryDirectory();
+    }
+
+    private void DetachedPreview_Failed(
+        object sender,
+        DetachedPreviewFailedEventArgs e)
+    {
+        if (_disposed || !ReferenceEquals(sender, _detachedPreview))
+            return;
+
+        var failure = ArchivePreviewFailureClassifier.Classify(e.Error);
+        ShowPreviewMessage(
+            _detachedPreviewTitle ?? Path.GetFileName(e.Path),
+            GetFailureMessage(failure));
+    }
+
+    private void ShowPreviewMessage(string title, string message)
+    {
+        fileListView.ShowPreviewStatus(
+            title,
+            message,
+            showProgress: false);
     }
 
     private string Translate(string id, string fallback)
@@ -346,67 +568,122 @@ public partial class ArchiveInfoPanel : UserControl, IDisposable, INotifyPropert
 
     private void BeginLoadArchive(string path)
     {
-        new Task(() =>
+        var cancellation = new CancellationTokenSource();
+        _archiveLoadCancellation = cancellation;
+        var token = cancellation.Token;
+        _ = Task.Run(() => LoadArchiveInBackground(path, cancellation, token));
+    }
+
+    private void LoadArchiveInBackground(string path, CancellationTokenSource cancellation, CancellationToken token)
+    {
+        try
         {
+            LoadArchiveCore(path, token);
+        }
+        finally
+        {
+            if (Interlocked.CompareExchange(ref _archiveLoadCancellation, null, cancellation) == cancellation)
+                cancellation.Dispose();
+        }
+    }
+
+    private void LoadArchiveCore(string path, CancellationToken token)
+    {
+        try
+        {
+            token.ThrowIfCancellationRequested();
             _totalZippedSize = (ulong)new FileInfo(path).Length;
 
             var root = new ArchiveFileEntry(Path.GetFileName(path), true);
             _fileEntries.Add(string.Empty, root);
 
-            try
-            {
-                LoadItemsFromArchive(path);
-            }
-            catch (Exception e)
-            {
-                ProcessHelper.WriteLog(e.ToString());
-                Dispatcher.Invoke(() => { lblLoading.Content = "Preview failed. See log for more details."; });
+            LoadItemsFromArchive(path, token);
+            token.ThrowIfCancellationRequested();
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            return;
+        }
+        catch (Exception e)
+        {
+            if (token.IsCancellationRequested)
                 return;
-            }
 
-            var folders = -1; // do not count root node
-            var files = 0;
-            ulong sizeU = 0L;
-            _fileEntries.ForEach(e =>
-            {
-                if (e.Value.IsFolder)
-                    folders++;
-                else
-                    files++;
+            ProcessHelper.WriteLog(e.ToString());
+            QueueUiAction(() => ShowArchiveLoadFailure(e));
+            return;
+        }
 
-                sizeU += e.Value.Size;
-            });
-
-            string t;
-            var d = folders != 0 ? $"{folders} folders" : string.Empty;
-            var f = files != 0 ? $"{files} files" : string.Empty;
-            if (!string.IsNullOrEmpty(d) && !string.IsNullOrEmpty(f))
-                t = $", {d} and {f}";
-            else if (string.IsNullOrEmpty(d) && string.IsNullOrEmpty(f))
-                t = string.Empty;
+        var folders = -1; // do not count root node
+        var files = 0;
+        ulong sizeU = 0L;
+        _fileEntries.ForEach(e =>
+        {
+            if (e.Value.IsFolder)
+                folders++;
             else
-                t = $", {d}{f}";
+                files++;
 
-            Dispatcher.Invoke(() =>
-            {
-                if (_disposed)
-                    return;
+            sizeU += e.Value.Size;
+        });
 
-                fileListView.SetDataContext(_fileEntries[string.Empty].Children.Keys);
-                archiveCount.Content =
-                    $"{_type} archive{t}";
-                archiveSizeC.Content =
-                    $"Compressed size {((long)_totalZippedSize).ToPrettySize(2)}";
-                archiveSizeU.Content = $"Uncompressed size {((long)sizeU).ToPrettySize(2)}";
-            });
+        string t;
+        var d = folders != 0 ? $"{folders} folders" : string.Empty;
+        var f = files != 0 ? $"{files} files" : string.Empty;
+        if (!string.IsNullOrEmpty(d) && !string.IsNullOrEmpty(f))
+            t = $": {d} and {f}";
+        else if (string.IsNullOrEmpty(d) && string.IsNullOrEmpty(f))
+            t = string.Empty;
+        else
+            t = $": {d}{f}";
 
+        QueueUiAction(() =>
+        {
+            if (_disposed || token.IsCancellationRequested)
+                return;
+
+            fileListView.SetDataContext(_fileEntries[string.Empty]);
+            fileListView.SetArchiveSummary(
+                $"{_type} archive{t}",
+                $"Compressed size: {((long)_totalZippedSize).ToPrettySize(2)}",
+                $"Uncompressed size: {((long)sizeU).ToPrettySize(2)}");
             LoadPercent = 100d;
-        }).Start();
+        });
     }
 
-    private void LoadItemsFromArchive(string path)
+    private void ReportLoadProgress(ArchiveLoadProgressThrottle throttle, FileStream fileStream)
+    {
+        var percent = fileStream.Length <= 0
+            ? 100d
+            : 100d * fileStream.Position / fileStream.Length;
+
+        if (throttle.ShouldReport(percent, Environment.TickCount64))
+            QueueUiAction(() =>
+            {
+                if (!_disposed)
+                    LoadPercent = percent;
+            });
+    }
+
+    private void QueueUiAction(Action action)
+    {
+        if (_disposed || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished)
+            return;
+
+        try
+        {
+            Dispatcher.BeginInvoke(action);
+        }
+        catch (InvalidOperationException)
+        {
+            // The preview can be closed while its background scan is finishing.
+        }
+    }
+
+    private void LoadItemsFromArchive(string path, CancellationToken cancellationToken)
     {
         using var fileStream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        var progress = new ArchiveLoadProgressThrottle();
 
         // ReaderFactory is slow... so limit its usage
         string[] useReader = [".tar.gz", ".tgz", ".tar.bz2", ".tar.lz", ".tar.xz"];
@@ -419,9 +696,8 @@ public partial class ArchiveInfoPanel : UserControl, IDisposable, INotifyPropert
 
             while (reader.MoveToNextEntry())
             {
-                if (_disposed)
-                    return;
-                LoadPercent = 100d * fileStream.Position / fileStream.Length;
+                cancellationToken.ThrowIfCancellationRequested();
+                ReportLoadProgress(progress, fileStream);
                 ProcessByLevel(reader.Entry);
             }
         }
@@ -433,64 +709,119 @@ public partial class ArchiveInfoPanel : UserControl, IDisposable, INotifyPropert
 
             foreach (var entry in archive.Entries)
             {
-                if (_disposed)
-                    return;
-                LoadPercent = 100d * fileStream.Position / fileStream.Length;
+                cancellationToken.ThrowIfCancellationRequested();
+                ReportLoadProgress(progress, fileStream);
                 ProcessByLevel(entry);
             }
         }
+
+        cancellationToken.ThrowIfCancellationRequested();
     }
 
     private void ProcessByLevel(IEntry entry)
     {
-        var pf = GetPathFragments(entry.Key);
+        var normalizedPath = ArchivePath.Normalize(entry.Key);
+        var pathParts = ArchivePath.GetAncestorPaths(normalizedPath).ToArray();
+        if (pathParts.Length == 0)
+            return;
 
         // process folders. When entry is a directory, all fragments are folders.
-        pf.Take(entry.IsDirectory ? pf.Length : pf.Length - 1)
-            .ForEach(f =>
+        var folderCount = entry.IsDirectory ? pathParts.Length : pathParts.Length - 1;
+        for (var i = 0; i < folderCount; i++)
+        {
+            var folderPath = pathParts[i];
+            if (_fileEntries.TryGetValue(folderPath, out var existing))
             {
-                // skip if current dir is already added
-                if (_fileEntries.ContainsKey(f))
+                // A malformed archive can declare a file and a folder at the
+                // same path. Keep the first object and ignore descendants that
+                // cannot be attached to it without changing it into a folder.
+                if (!existing.IsFolder)
                     return;
 
-                _fileEntries.TryGetValue(GetDirectoryName(f), out var parent);
+                continue;
+            }
 
-                var afe = new ArchiveFileEntry(Path.GetFileName(f), true, parent, f);
+            var parentPath = ArchivePath.GetDirectoryName(folderPath);
+            if (!string.IsNullOrEmpty(parentPath) &&
+                (!_fileEntries.TryGetValue(parentPath, out var parent) || !parent.IsFolder))
+            {
+                return;
+            }
 
-                _fileEntries.Add(f, afe);
-            });
+            _fileEntries.TryGetValue(parentPath, out var folderParent);
+            var folderName = ArchivePath.GetFileName(folderPath);
+            if (folderName.Length == 0)
+                return;
 
-        // add the last path fragments, which is a file
+            _fileEntries.TryAdd(
+                folderPath,
+                new ArchiveFileEntry(folderName, true, folderParent, folderPath));
+        }
+
+        // Add the last path fragment, which is a file.
         if (!entry.IsDirectory)
         {
-            var file = pf.Last();
+            var file = pathParts[^1];
 
-            _fileEntries.TryGetValue(GetDirectoryName(file), out var parent);
+            // ZIP and TAR archives can legally contain duplicate paths. The tree
+            // has one node per path, so keep the first item and continue listing
+            // the rest instead of failing the complete archive.
+            if (_fileEntries.ContainsKey(file))
+                return;
 
-            _fileEntries.Add(file, new ArchiveFileEntry(Path.GetFileName(entry.Key), false, parent, file)
+            var parentPath = ArchivePath.GetDirectoryName(file);
+            if (!string.IsNullOrEmpty(parentPath) &&
+                (!_fileEntries.TryGetValue(parentPath, out var parent) || !parent.IsFolder))
+            {
+                return;
+            }
+
+            _fileEntries.TryGetValue(parentPath, out var fileParent);
+            var fileName = ArchivePath.GetFileName(file);
+            if (fileName.Length == 0)
+                return;
+
+            _fileEntries.Add(file, new ArchiveFileEntry(fileName, false, fileParent, file)
             {
                 Encrypted = entry.IsEncrypted,
-                Size = (ulong)entry.Size,
+                Size = entry.Size > 0 ? (ulong)entry.Size : 0,
                 ModifiedDate = entry.LastModifiedTime ?? new DateTime()
             });
         }
     }
 
-    private string GetDirectoryName(string path)
+    private void ShowArchiveLoadFailure(Exception exception)
     {
-        var d = Path.GetDirectoryName(path);
+        if (_disposed)
+            return;
 
-        return d ?? string.Empty;
+        loadingProgress.Visibility = Visibility.Collapsed;
+        lblLoading.Text = GetFailureMessage(ArchivePreviewFailureClassifier.Classify(exception));
     }
 
-    private string[] GetPathFragments(string path)
+    private string GetFailureMessage(ArchivePreviewFailure failure)
     {
-        if (string.IsNullOrEmpty(path))
-            return [];
-
-        var frags = path.Split('\\', '/').Where(f => !string.IsNullOrEmpty(f)).ToArray();
-
-        return [.. frags.Select((s, i) => frags.Take(i + 1).Aggregate((a, b) => a + "\\" + b))];
+        return failure switch
+        {
+            ArchivePreviewFailure.Encrypted => Translate(
+                "ArchivePreview_Encrypted",
+                "Encrypted files cannot be previewed yet."),
+            ArchivePreviewFailure.TooLarge => Translate(
+                "ArchivePreview_TooLarge",
+                "This file is larger than 512 MB and was not extracted."),
+            ArchivePreviewFailure.MissingEntry => Translate(
+                "ArchivePreview_EntryMissing",
+                "The selected file is no longer present in the archive."),
+            ArchivePreviewFailure.Incomplete => Translate(
+                "ArchivePreview_Incomplete",
+                "The archive is incomplete or one of its volumes is missing."),
+            ArchivePreviewFailure.InvalidFormat => Translate(
+                "ArchivePreview_Invalid",
+                "The archive is damaged or uses an unsupported format."),
+            _ => Translate(
+                "ArchivePreview_Failed",
+                "Preview failed. See the diagnostic log for more details."),
+        };
     }
 
     [NotifyPropertyChangedInvocator]

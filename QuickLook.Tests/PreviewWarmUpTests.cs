@@ -30,6 +30,15 @@ namespace QuickLook.Tests;
 /// </summary>
 internal class PreviewWarmUpTests : SettingsFixture
 {
+    public void RealPreviewsSkipOnlyTheirOwnSample()
+    {
+        PreviewWarmUp.NoteFamily("QuickLook.Plugin.ImageViewer");
+        Assert.False(PreviewWarmUp.NeedsSample("quicklook.plugin.imageviewer"), "image already loaded");
+        Assert.True(PreviewWarmUp.NeedsSample("QuickLook.Plugin.PDFViewer"), "PDF still needs its own warm-up");
+        PreviewWarmUp.ResetForTests();
+        Assert.True(PreviewWarmUp.NeedsSample("QuickLook.Plugin.ImageViewer"), "new session");
+    }
+
     public override void Setup()
     {
         base.Setup();

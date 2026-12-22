@@ -20,6 +20,7 @@ using QuickLook.Common.Helpers;
 using QuickLook.Common.Plugin;
 using System;
 using System.IO;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
@@ -27,13 +28,14 @@ using System.Windows.Threading;
 
 namespace QuickLook.Plugin.PDFViewer;
 
-public sealed class Plugin : IViewer
+public sealed class Plugin : IViewer, IPreviewQuiesce
 {
     private ContextObject _context;
     private string _path;
     private PdfViewerControl _pdfControl;
     private PasswordControl _passwordControl;
     private bool _disposed;
+    private CancellationTokenSource _load;
     private bool _lowMemoryMode;
 
     public int Priority => -1;
@@ -82,59 +84,105 @@ public sealed class Plugin : IViewer
 
         // Don't load the document just to size the window. View loads it once
         // and resizes afterwards, so the PDF is not parsed twice.
-        context.PreferredSize = new Size { Width = 800, Height = 600 };
+        context.PreferredSize = ContextObject.DefaultPreviewSize;
+        context.DeferResizeUntilReady = true;
     }
 
     public void View(string path, ContextObject context)
     {
-        _pdfControl = new PdfViewerControl();
-        context.ViewerContent = _pdfControl;
-
-        // v6.1.3: the previous preview of this exact file version left its parsed
-        // document behind, so there is nothing to copy or parse.
-        _pdfControl.LowMemoryMode = _lowMemoryMode;
-
-        if (!_lowMemoryMode && PdfDocumentCache.TryTake(path, out var cached))
+        // Parse in parallel with panel construction. Register delivery only
+        // after the panel exists, even if a constructor pumps dispatcher events.
+        PdfDocumentWrapper cached = null;
+        Task<PdfDocumentWrapper> loading = null;
+        var token = CancellationToken.None;
+        if (_lowMemoryMode || !PdfDocumentCache.TryTake(path, out cached))
         {
-            ApplyDocument(cached, path, context);
-            return;
+            _load = new CancellationTokenSource();
+            token = _load.Token;
+            loading = Task.Run(() =>
+            {
+                using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                return new PdfDocumentWrapper(stream, null, token);
+            }, token);
         }
 
-        // v3.23.0: parsing a large PDF (Pdfium) can take hundreds of ms. Run
-        // it off the UI thread so the preview window stays responsive (close /
-        // scroll / switch) while the document loads; the parsed document is
-        // applied back on the UI thread when ready.
-        _ = Task.Run(() =>
+        try
         {
-            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-            return new PdfDocumentWrapper(stream);
-        }).ContinueWith(t =>
+            _pdfControl = new PdfViewerControl { LowMemoryMode = _lowMemoryMode };
+        }
+        catch
         {
-            _pdfControl.Dispatcher.BeginInvoke(() =>
-            {
-                if (_disposed)
-                {
-                    if (t.IsCompletedSuccessfully)
-                        t.Result.Dispose();
-                    return;
-                }
+            _load?.Cancel();
+            cached?.Dispose();
+            throw;
+        }
+        finally
+        {
+            if (loading != null)
+                CompleteLoad(loading, token, path, context, Dispatcher.CurrentDispatcher);
+        }
 
-                if (t.IsFaulted)
+        if (cached != null)
+            ApplyDocument(cached, path, context);
+    }
+
+    private void CompleteLoad(Task<PdfDocumentWrapper> loading, CancellationToken token,
+        string path, ContextObject context, Dispatcher dispatcher)
+    {
+        _ = loading.ContinueWith(t =>
+        {
+            var result = BackgroundTaskResult<PdfDocumentWrapper>.Read(t);
+            if (token.IsCancellationRequested)
+            {
+                if (result.IsSuccess)
+                    result.Value.Dispose();
+                return;
+            }
+
+            try
+            {
+                dispatcher.BeginInvoke(new Action(() =>
                 {
-                    var error = t.Exception?.GetBaseException();
-                    if (error is PdfException pe &&
-                        pe.Message == "Password required or incorrect password")
+                    if (_disposed || token.IsCancellationRequested || _pdfControl == null)
                     {
-                        ShowPasswordControl(path, context);
+                        if (result.IsSuccess)
+                            result.Value.Dispose();
                         return;
                     }
 
-                    ShowError(context, error?.ToString() ?? "Failed to load PDF.");
-                    return;
-                }
+                    if (result.State == BackgroundTaskState.Canceled)
+                        return;
 
-                ApplyDocument(t.Result, path, context);
-            });
+                    if (!result.IsSuccess)
+                    {
+                        ProcessHelper.WriteLog(
+                            $"[PDF] Failed to load \"{path}\": {result.Error}");
+
+                        if (result.Error is PdfException pe &&
+                            pe.Message == "Password required or incorrect password")
+                        {
+                            ShowPasswordControl(path, context);
+                            return;
+                        }
+
+                        ShowError(
+                            context,
+                            result.Error?.ToString() ?? "Failed to load PDF.");
+                        return;
+                    }
+
+                    ApplyDocument(result.Value, path, context);
+                }), DispatcherPriority.Background);
+            }
+            catch (Exception e)
+            {
+                if (result.IsSuccess)
+                    result.Value.Dispose();
+
+                ProcessHelper.WriteLog(
+                    $"[PDF] Could not dispatch the loaded document for \"{path}\": " +
+                    e.GetBaseException().Message);
+            }
         }, TaskScheduler.Default);
     }
 
@@ -147,6 +195,8 @@ public sealed class Plugin : IViewer
     {
         try
         {
+            // Keep the previous preview visible during the file copy and parse.
+            context.ViewerContent = _pdfControl;
             _pdfControl.FirstPagePresented += OnFirstPagePresented;
             _pdfControl.LoadPdf(document, deferPageRender: true, sourcePath: path);
 
@@ -179,13 +229,27 @@ public sealed class Plugin : IViewer
         }
     }
 
+    public void Quiesce()
+    {
+        if (_disposed)
+            return;
+        _disposed = true;
+        _load?.Cancel();
+        _pdfControl?.Quiesce();
+    }
+
     public void Cleanup()
     {
         GC.SuppressFinalize(this);
-        _disposed = true;
-
+        Quiesce();
+        _load?.Dispose();
+        _load = null;
+        _passwordControl = null;
         if (_pdfControl != null)
+        {
+            _pdfControl.CurrentPageChanged -= UpdateWindowCaption;
             _pdfControl.FirstPagePresented -= OnFirstPagePresented;
+        }
 
         // v6.1.3: keep the parsed document for the next preview instead of
         // throwing it away; the cache decides whether it is safe to reuse.
@@ -215,6 +279,8 @@ public sealed class Plugin : IViewer
         _passwordControl = new PasswordControl();
         _passwordControl.PasswordRequested += (string password) =>
         {
+            if (_disposed)
+                return false;
             try
             {
                 context.ViewerContent = _pdfControl;
@@ -272,12 +338,13 @@ public sealed class Plugin : IViewer
 
     private void ResizeWindowToContent(ContextObject context)
     {
-        context.SetPreferredSizeFit(_pdfControl.GetDesiredControlSize(), 0.9);
+        context.SetPreferredPageSize(_pdfControl.GetDesiredControlSize(), _pdfControl.TotalPages > 1);
 
         // v3.31.0: ask the host through the public ContextObject API instead of
         // reflecting into QuickLookNext.ViewerWindow's private
         // ResizeAndCentreExistingWindow method. The plugin only needs
         // QuickLook.Common, so host internals can change freely again.
-        context.ApplyPreferredSizeNow();
+        if (context.ApplyPreferredSizeNow())
+            context.DeferResizeUntilReady = false;
     }
 }

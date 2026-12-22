@@ -15,14 +15,11 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-using CsvHelper;
-using CsvHelper.Configuration;
+using QuickLook.Common.Plugin;
 using System;
 using System.Collections.Generic;
-using System.Globalization;
 using System.IO;
 using System.Linq;
-using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
@@ -31,7 +28,6 @@ using System.Windows.Controls.Primitives;
 using System.Windows.Data;
 using System.Windows.Input;
 using System.Windows.Media;
-using UtfUnknown;
 
 namespace QuickLook.Plugin.CsvViewer;
 
@@ -50,12 +46,16 @@ public partial class CsvViewerPanel : UserControl
 
         PreviewKeyDown += CsvViewerPanel_PreviewKeyDown;
         dataGrid.LoadingRow += DataGrid_LoadingRow;
+        dataGrid.UnloadingRow += (_, e) => _realizedRows.Remove(e.Row);
     }
 
     public List<string[]> Rows { get; private set; } = [];
 
-    private readonly List<(int RowIndex, int ColumnIndex)> _matches = [];
-    private readonly HashSet<(int RowIndex, int ColumnIndex)> _matchSet = [];
+    private List<(int RowIndex, int ColumnIndex)> _matches = [];
+    private readonly HashSet<DataGridRow> _realizedRows = [];
+    private readonly LatestPreviewRequest _search = new();
+    private bool _searchPending;
+    private int _pendingMoves;
     private int _currentMatchIndex = -1;
 
     /// <summary>
@@ -67,7 +67,7 @@ public partial class CsvViewerPanel : UserControl
     {
         ResetView();
 
-        var rows = await Task.Run(() => ParseFile(path, cancellationToken), cancellationToken);
+        var rows = await Task.Run(() => CsvPreviewReader.ParseFile(path, cancellationToken), cancellationToken);
 
         if (cancellationToken.IsCancellationRequested)
             return;
@@ -89,8 +89,8 @@ public partial class CsvViewerPanel : UserControl
     {
         Rows = [];
         dataGrid.Columns.Clear();
-        _matches.Clear();
-        _matchSet.Clear();
+        CancelSearch();
+        _matches = [];
         _currentMatchIndex = -1;
         searchPanel.SetMatchCount(0, 0);
         searchPanel.Visibility = Visibility.Collapsed;
@@ -117,59 +117,6 @@ public partial class CsvViewerPanel : UserControl
         messageLabel.Visibility = Visibility.Collapsed;
     }
 
-    private static List<string[]> ParseFile(string path, CancellationToken cancellationToken)
-    {
-        const int limit = 10000;
-        var rows = new List<string[]>();
-
-        var encoding = CharsetDetector.DetectFromFile(path).Detected?.Encoding ??
-                       Encoding.Default;
-
-        using var sr = new StreamReader(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite), encoding);
-
-        // Use fixed delimiters for known extensions to avoid mis-detection on small samples.
-        var extension = Path.GetExtension(path);
-        var delimiter = extension.Equals(".tsv", StringComparison.OrdinalIgnoreCase)
-            ? "\t"
-            : extension.Equals(".psv", StringComparison.OrdinalIgnoreCase)
-                ? "|"
-                : null;
-
-        var conf = new CsvConfiguration(CultureInfo.CurrentUICulture)
-        {
-            MissingFieldFound = null,
-            BadDataFound = null,
-            DetectDelimiter = delimiter == null,
-        };
-
-        if (delimiter != null)
-        {
-            // Force delimiter for TSV/PSV so CsvHelper doesn't auto-detect incorrectly.
-            conf.Delimiter = delimiter;
-        }
-
-        using var parser = new CsvParser(sr, conf);
-        var i = 0;
-        while (parser.Read())
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-
-            var row = parser.Record;
-            if (row == null)
-                break;
-            row = Concat([$"{i++ + 1}".PadLeft(6)], row);
-
-            if (i > limit)
-            {
-                rows.Add([.. Enumerable.Repeat("...", row.Length)]);
-                break;
-            }
-
-            rows.Add(row);
-        }
-
-        return rows;
-    }
 
     private void SetupColumnBinding(int rowLength)
     {
@@ -235,6 +182,7 @@ public partial class CsvViewerPanel : UserControl
 
     private void DataGrid_LoadingRow(object sender, DataGridRowEventArgs e)
     {
+        _realizedRows.Add(e.Row);
         UpdateRowHighlights(e.Row);
     }
 
@@ -245,71 +193,84 @@ public partial class CsvViewerPanel : UserControl
             return;
         }
 
-        var rowIndex = dataGrid.ItemContainerGenerator.IndexFromContainer(row);
-        for (var columnIndex = 0; columnIndex < dataGrid.Columns.Count; columnIndex++)
+        var rowIndex = row.GetIndex();
+        var presenter = FindVisualChild<DataGridCellsPresenter>(row);
+        if (presenter == null)
         {
-            // Do not pass scrollIntoView: true here — this is called from DataGrid_LoadingRow
-            // during initial rendering, and forcing ScrollIntoView causes the cascading
-            // auto-scroll bug on large files with virtualization enabled.
-            var cell = GetCell(row, columnIndex, scrollIntoView: false);
-            if (cell == null)
-            {
-                continue;
-            }
+            row.ApplyTemplate();
+            presenter = FindVisualChild<DataGridCellsPresenter>(row);
+        }
+        if (presenter == null)
+            return;
 
-            if (_matchSet.Contains((rowIndex, columnIndex)))
+        var next = _matches.BinarySearch((rowIndex, 0));
+        if (next < 0)
+            next = ~next;
+        for (int column = 0; column < dataGrid.Columns.Count; column++)
+        {
+            bool match = next < _matches.Count && _matches[next] == (rowIndex, column);
+            if (presenter.ItemContainerGenerator.ContainerFromIndex(column) is DataGridCell cell)
             {
-                cell.Background = _currentMatchIndex >= 0 && _matches[_currentMatchIndex].RowIndex == rowIndex && _matches[_currentMatchIndex].ColumnIndex == columnIndex
-                    ? CurrentMatchBrush
-                    : MatchBrush;
+                if (match)
+                    cell.Background = next == _currentMatchIndex ? CurrentMatchBrush : MatchBrush;
+                else
+                    cell.ClearValue(BackgroundProperty);
             }
-            else
-            {
-                cell.ClearValue(BackgroundProperty);
-            }
+            if (match)
+                next++;
         }
     }
 
-    private void ExecuteSearch()
+    internal void CancelSearch()
     {
-        var query = searchPanel.SearchText ?? string.Empty;
-        _matches.Clear();
-        _matchSet.Clear();
+        _search.Invalidate();
+        _searchPending = false;
+        _pendingMoves = 0;
+    }
+
+    private async void ExecuteSearch()
+    {
+        CancelSearch();
+        var query = searchPanel.SearchText;
+        var rows = Rows;
+        var columns = dataGrid.Columns.Count;
+        var matchCase = searchPanel.MatchCase;
+        _matches = [];
         _currentMatchIndex = -1;
+        searchPanel.SetMatchCount(0, 0);
+        dataGrid.SelectedCells.Clear();
+        UpdateVisibleCellHighlights();
+        if (string.IsNullOrEmpty(query))
+            return;
 
-        if (!string.IsNullOrEmpty(query))
+        var request = _search.Begin();
+        _searchPending = true;
+        try
         {
-            var comparison = searchPanel.MatchCase
-                ? StringComparison.Ordinal
-                : StringComparison.OrdinalIgnoreCase;
+            await Task.Delay(120, request);
+            var matches = await Task.Run(() => CsvSearch.Find(rows, columns, query, matchCase, request), request);
+            if (!_search.IsCurrent(request))
+                return;
 
-            for (var rowIndex = 0; rowIndex < Rows.Count; rowIndex++)
+            _matches = matches;
+            _searchPending = false;
+            if (matches.Count > 0)
             {
-                var row = Rows[rowIndex];
-                for (var columnIndex = 0; columnIndex < row.Length; columnIndex++)
-                {
-                    var cellValue = row[columnIndex];
-                    if (!string.IsNullOrEmpty(cellValue) && cellValue.IndexOf(query, comparison) >= 0)
-                    {
-                        _matches.Add((rowIndex, columnIndex));
-                        _matchSet.Add((rowIndex, columnIndex));
-                    }
-                }
-            }
-
-            if (_matches.Count > 0)
-            {
-                _currentMatchIndex = 0;
+                _currentMatchIndex = ((_pendingMoves % matches.Count) + matches.Count) % matches.Count;
+                UpdateCurrentMatchSelection();
             }
         }
-
-        searchPanel.SetMatchCount(_currentMatchIndex + 1, _matches.Count);
-        UpdateVisibleCellHighlights();
-        UpdateCurrentMatchSelection();
+        catch (OperationCanceledException) when (request.IsCancellationRequested) { }
     }
 
     private void MoveMatch(int direction)
     {
+        if (_searchPending)
+        {
+            _pendingMoves += direction;
+            return;
+        }
+
         if (_matches.Count == 0)
         {
             return;
@@ -346,14 +307,9 @@ public partial class CsvViewerPanel : UserControl
         dataGrid.SelectedCells.Add(cellInfo);
         dataGrid.ScrollIntoView(rowItem, column);
 
-        Dispatcher.BeginInvoke(new Action(() =>
-        {
-            UpdateVisibleCellHighlights();
-
-            var row = GetRow(RowIndex);
-            var cell = GetCell(row, ColumnIndex);
-            cell?.Focus();
-        }), System.Windows.Threading.DispatcherPriority.Background);
+        // Leave keyboard focus in the search field while typing.
+        Dispatcher.BeginInvoke(new Action(UpdateVisibleCellHighlights),
+            System.Windows.Threading.DispatcherPriority.Background);
 
         searchPanel.SetMatchCount(_currentMatchIndex + 1, _matches.Count);
     }
@@ -361,15 +317,22 @@ public partial class CsvViewerPanel : UserControl
     private void ShowSearchPanel()
     {
         searchPanel.Visibility = Visibility.Visible;
-        searchPanel.FocusSearchText();
+        // The formerly collapsed TextBox needs its first layout before it can take focus.
+        Dispatcher.BeginInvoke(new Action(() =>
+        {
+            if (searchPanel.IsVisible)
+                searchPanel.FocusSearchText();
+        }), System.Windows.Threading.DispatcherPriority.Input);
+        if (!_searchPending && _matches.Count == 0 && !string.IsNullOrEmpty(searchPanel.SearchText))
+            ExecuteSearch();
     }
 
     private void HideSearchPanel()
     {
         searchPanel.Visibility = Visibility.Collapsed;
         dataGrid.SelectedCells.Clear();
-        _matches.Clear();
-        _matchSet.Clear();
+        CancelSearch();
+        _matches = [];
         _currentMatchIndex = -1;
         searchPanel.SetMatchCount(0, 0);
         UpdateVisibleCellHighlights();
@@ -377,92 +340,8 @@ public partial class CsvViewerPanel : UserControl
 
     private void UpdateVisibleCellHighlights()
     {
-        foreach (var row in GetVisibleRows())
-        {
-            if (row.Item is not string[])
-            {
-                continue;
-            }
-
-            var rowIndex = dataGrid.ItemContainerGenerator.IndexFromContainer(row);
-            for (var columnIndex = 0; columnIndex < dataGrid.Columns.Count; columnIndex++)
-            {
-                // Only update already-visible cells; no need to force scroll here.
-                var cell = GetCell(row, columnIndex, scrollIntoView: false);
-                if (cell == null)
-                {
-                    continue;
-                }
-
-                if (_matchSet.Contains((rowIndex, columnIndex)))
-                {
-                    cell.Background = _currentMatchIndex >= 0 && _matches[_currentMatchIndex].RowIndex == rowIndex && _matches[_currentMatchIndex].ColumnIndex == columnIndex
-                        ? CurrentMatchBrush
-                        : MatchBrush;
-                }
-                else
-                {
-                    cell.ClearValue(BackgroundProperty);
-                }
-            }
-        }
-    }
-
-    private IEnumerable<DataGridRow> GetVisibleRows()
-    {
-        for (var index = 0; index < dataGrid.Items.Count; index++)
-        {
-            if (dataGrid.ItemContainerGenerator.ContainerFromIndex(index) is DataGridRow row)
-            {
-                yield return row;
-            }
-        }
-    }
-
-    private DataGridRow GetRow(int index)
-    {
-        if (index < 0 || index >= dataGrid.Items.Count)
-        {
-            return null;
-        }
-
-        if (dataGrid.ItemContainerGenerator.ContainerFromIndex(index) is DataGridRow row)
-        {
-            return row;
-        }
-
-        dataGrid.UpdateLayout();
-        dataGrid.ScrollIntoView(dataGrid.Items[index]);
-        return dataGrid.ItemContainerGenerator.ContainerFromIndex(index) as DataGridRow;
-    }
-
-    private DataGridCell GetCell(DataGridRow row, int columnIndex, bool scrollIntoView = true)
-    {
-        if (row == null)
-        {
-            return null;
-        }
-
-        var presenter = FindVisualChild<DataGridCellsPresenter>(row);
-        if (presenter == null)
-        {
-            row.ApplyTemplate();
-            presenter = FindVisualChild<DataGridCellsPresenter>(row);
-        }
-
-        if (presenter == null)
-        {
-            return null;
-        }
-
-        var cell = presenter.ItemContainerGenerator.ContainerFromIndex(columnIndex) as DataGridCell;
-        if (cell == null && scrollIntoView)
-        {
-            dataGrid.ScrollIntoView(row.Item, dataGrid.Columns[columnIndex]);
-            cell = presenter.ItemContainerGenerator.ContainerFromIndex(columnIndex) as DataGridCell;
-        }
-
-        return cell;
+        foreach (var row in _realizedRows)
+            UpdateRowHighlights(row);
     }
 
     private static T FindVisualChild<T>(DependencyObject parent)
@@ -503,15 +382,5 @@ public partial class CsvViewerPanel : UserControl
         }
 
         return brush;
-    }
-
-    public static T[] Concat<T>(T[] x, T[] y)
-    {
-        if (x == null) throw new ArgumentNullException("x");
-        if (y == null) throw new ArgumentNullException("y");
-        var oldLen = x.Length;
-        Array.Resize(ref x, x.Length + y.Length);
-        Array.Copy(y, 0, x, oldLen, y.Length);
-        return x;
     }
 }

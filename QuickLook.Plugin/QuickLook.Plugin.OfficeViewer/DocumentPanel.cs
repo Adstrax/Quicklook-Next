@@ -15,16 +15,16 @@ namespace QuickLook.Plugin.OfficeViewer;
 /// way around it; a rail row is an anchor and scrolling is what getting there takes, which is what the base
 /// class already does with a navigation target.
 /// </summary>
-public sealed class DocumentPanel : OfficePanelBase
+public sealed class DocumentPanel : OfficePanelBase, QuickLook.Common.Plugin.IFullBleedEmbeddedPreview
 {
-    public DocumentPanel(string path)
+    public DocumentPanel(string path) : base(dockNavigation: true)
     {
         // v5.7.0: the pictures go to a temp folder served over a virtual host, so a photo-heavy
         // document no longer has to fit in one HTML string (NavigateToString stops at 2 MB).
         // v6.1.2: an unchanged document reuses its parsed page and images when the user comes back
         // to it; the cache hands the panel its own copy, so normal disposal still applies.
-        NavigateAsync(() => OfficePanelCache.Get(
+        NavigateAsync(request => OfficePanelCache.Get(
             path,
-            folder => DocxToHtml.Convert(path, folder, ImageHost)));
+            (folder, sharedToken) => DocxToHtml.Convert(path, folder, ImageHost, sharedToken), request));
     }
 }

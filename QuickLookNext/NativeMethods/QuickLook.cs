@@ -61,8 +61,10 @@ internal static class QuickLookNext
     /// </summary>
     private const int SIGDN_FILESYSPATH = unchecked((int)0x80058000);
 
+    // Both Shell name APIs return CoTaskMem strings. LPWStr out parameters let the
+    // interop marshaler copy and free them, including on early returns.
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
-    private static extern int SHGetNameFromIDList(IntPtr pidl, int sigdnName, out IntPtr ppszName);
+    private static extern int SHGetNameFromIDList(IntPtr pidl, int sigdnName, [MarshalAs(UnmanagedType.LPWStr)] out string ppszName);
 
     [DllImport("shell32.dll")]
     private static extern void ILFree(IntPtr pidl);
@@ -117,15 +119,19 @@ internal static class QuickLookNext
             CurrentFile = currentFile,
         };
 
-        ShellQueue.Add(request);
-        request.Done.Wait();
+        if (!request.Submit(1500))
+        {
+            selectedPath = string.Empty;
+            report = "shell navigation unavailable";
+            return false;
+        }
 
         report = request.Report ?? string.Empty;
         selectedPath = request.SelectedPath ?? string.Empty;
         return request.Moved;
     }
 
-    private static bool TryMoveSelectionCore(int delta, string currentFile, out string report,
+    private static bool TryMoveSelectionCore(MoveSelectionRequest request, int delta, string currentFile, out string report,
         out string selectedPath)
     {
         report = string.Empty;
@@ -144,7 +150,7 @@ internal static class QuickLookNext
             foreach (var browser in browsers)
             {
                 // Fast path: the window whose focused item is the file being previewed.
-                if (TryMoveInView(browser, delta, name, mustMatchFocus: true, out selectedPath))
+                if (TryMoveInView(request, browser, delta, name, mustMatchFocus: true, out selectedPath))
                 {
                     report = MoveReport(delta);
                     return true;
@@ -153,7 +159,7 @@ internal static class QuickLookNext
 
             foreach (var browser in browsers)
             {
-                if (TryMoveInView(browser, delta, name, mustMatchFocus: false, out selectedPath))
+                if (TryMoveInView(request, browser, delta, name, mustMatchFocus: false, out selectedPath))
                 {
                     report = $"{MoveReport(delta)} (by name)";
                     return true;
@@ -176,6 +182,10 @@ internal static class QuickLookNext
         }
     }
 
+    internal static bool SameSelectionPath(string expected, string candidate) =>
+        !string.IsNullOrEmpty(expected) &&
+        string.Equals(expected, candidate, StringComparison.OrdinalIgnoreCase);
+
     private static string MoveReport(int delta) => delta switch
     {
         0 => "selected the file",
@@ -194,28 +204,29 @@ internal static class QuickLookNext
     /// views whose focused item is <paramref name="name"/>, which is what makes the first pass pick
     /// the right window instead of a random one showing a file with the same name.
     /// </summary>
-    private static bool TryMoveInView(IShellBrowser browser, int delta, string name, bool mustMatchFocus,
+    private static bool TryMoveInView(MoveSelectionRequest request, IShellBrowser browser, int delta, string name, bool mustMatchFocus,
         out string selectedPath)
     {
         selectedPath = string.Empty;
-        IntPtr psvPtr = IntPtr.Zero;
         IShellView view = null;
 
         try
         {
-            if (browser.QueryActiveShellView(out psvPtr) != S_OK || psvPtr == IntPtr.Zero)
+            if (request.Expired || browser.QueryActiveShellView(out view) != S_OK || view == null)
                 return false;
 
-            view = (IShellView)Marshal.GetObjectForIUnknown(psvPtr);
             if (view is not IFolderView folderView)
                 return false;
 
             if (folderView.ItemCount(SVGIO_ALLVIEW, out var count) != S_OK || count <= 0)
                 return false;
 
+            bool MatchesAnchor(IFolderView folder, int item) =>
+                SameSelectionPath(request.CurrentFile, ItemFileSystemPath(folder, item));
+
             var index = -1;
             if (folderView.GetFocusedItem(out var focused) == S_OK && focused >= 0 && focused < count &&
-                NameMatches(ItemName(folderView, focused), name))
+                MatchesAnchor(folderView, focused))
             {
                 index = focused;
             }
@@ -225,27 +236,14 @@ internal static class QuickLookNext
             }
             else
             {
-                // An exact name first, then the display name (which Explorer returns without the
-                // extension) - a folder holding both "photo.jpg" and "photo.png" must not be guessed.
-                for (var i = 0; i < count; i++)
+                // Display names can hide extensions. Resolve candidates against
+                // the full path in one pass, including across multiple windows.
+                for (var i = 0; i < count && !request.Expired; i++)
                 {
-                    var itemName = ItemName(folderView, i);
-                    if (string.Equals(itemName, name, StringComparison.OrdinalIgnoreCase))
+                    if (NameMatches(ItemName(folderView, i), name) && MatchesAnchor(folderView, i))
                     {
                         index = i;
                         break;
-                    }
-                }
-
-                if (index < 0)
-                {
-                    for (var i = 0; i < count; i++)
-                    {
-                        if (NameMatches(ItemName(folderView, i), name))
-                        {
-                            index = i;
-                            break;
-                        }
                     }
                 }
             }
@@ -254,7 +252,7 @@ internal static class QuickLookNext
                 return false;
 
             var target = index + delta;
-            if (target < 0 || target >= count)
+            if (request.Expired || target < 0 || target >= count)
                 return false;
 
             if (folderView.SelectItem(target,
@@ -289,9 +287,8 @@ internal static class QuickLookNext
         {
             foreach (var kind in new[] { SIGDN_PARENTRELATIVEPARSING, SIGDN_NORMALDISPLAY })
             {
-                if (SHGetNameFromIDList(pidl, kind, out var namePtr) == S_OK && namePtr != IntPtr.Zero)
+                if (SHGetNameFromIDList(pidl, kind, out var value) == S_OK)
                 {
-                    var value = Marshal.PtrToStringUni(namePtr);
                     if (!string.IsNullOrEmpty(value))
                         return value;
                 }
@@ -323,6 +320,25 @@ internal static class QuickLookNext
             StringComparison.OrdinalIgnoreCase);
     }
 
+    private static IShellBrowser GetWindowBrowser(object dispatch)
+    {
+        if (dispatch == null)
+            return null;
+
+        try
+        {
+            var provider = (IServiceProvider)dispatch;
+            var browserIid = IID_IShellBrowser;
+            return provider.QueryService(ref browserIid, ref browserIid, out var browser) == S_OK
+                ? browser
+                : null;
+        }
+        finally
+        {
+            Marshal.ReleaseComObject(dispatch);
+        }
+    }
+
     /// <summary>
     /// Every folder window's shell browser, foreground first. The order matters: the first pass
     /// wants the window the user is working in.
@@ -348,26 +364,18 @@ internal static class QuickLookNext
             {
                 try
                 {
-                    var dispObj = windows.Item(i);
-                    if (dispObj == null)
+                    var browser = GetWindowBrowser((object)windows.Item(i));
+                    if (browser == null)
                         continue;
 
-                    var provider = (IServiceProvider)dispObj;
-                    var browserIid = IID_IShellBrowser;
-                    if (provider.QueryService(ref browserIid, ref browserIid, out var sbPtr) != S_OK)
-                        continue;
-
-                    var browser = (IShellBrowser)Marshal.GetObjectForIUnknown(sbPtr);
+                    browsers.Add(browser);
                     searched++;
 
                     if (browser.GetWindow(out var phwnd) == S_OK &&
                         (phwnd == foreground || (tabWindow != IntPtr.Zero && tabWindow == phwnd)))
                     {
+                        browsers.RemoveAt(browsers.Count - 1);
                         browsers.Insert(0, browser);
-                    }
-                    else
-                    {
-                        browsers.Add(browser);
                     }
                 }
                 catch (Exception e)
@@ -419,7 +427,12 @@ internal static class QuickLookNext
         if (hwnd == IntPtr.Zero)
             return FocusedWindowType.Invalid;
 
-        if (IsCursorActivated(hwnd))
+        // Read the foreground thread once. Attaching input queues can change
+        // keyboard state and couple our hook to an unresponsive Explorer.
+        var threadId = GetWindowThreadProcessId(hwnd, out _);
+        var info = new GUITHREADINFO { cbSize = Marshal.SizeOf<GUITHREADINFO>() };
+        if (threadId == 0 || !GetGUIThreadInfo(threadId, ref info) ||
+            info.flags != 0 || info.hwndCaret != IntPtr.Zero)
             return FocusedWindowType.Invalid;
 
         var cls = GetClassNameString(hwnd);
@@ -434,7 +447,7 @@ internal static class QuickLookNext
         // File Explorer
         if (cls is "ExploreWClass" or "CabinetWClass")
         {
-            if (!IsExplorerSearchBoxFocused())
+            if (!IsExplorerSearchBoxFocused(info.hwndFocus))
                 return FocusedWindowType.Explorer;
         }
 
@@ -442,7 +455,7 @@ internal static class QuickLookNext
         if (cls == "#32770")
         {
             if (FindWindowEx(hwnd, IntPtr.Zero, "DUIViewWndClassName", null) != IntPtr.Zero
-                && !IsExplorerSearchBoxFocused())
+                && !IsExplorerSearchBoxFocused(info.hwndFocus))
                 return FocusedWindowType.Dialog;
         }
 
@@ -451,17 +464,35 @@ internal static class QuickLookNext
 
     // Shell COM (SHDocVw/ShellWindows) must run on an STA thread. Reuse a single
     // dedicated worker instead of creating and joining a new thread on every
-    // call (FocusMonitor polls selection every 500 ms). No WPF Dispatcher here:
+    // call. No WPF Dispatcher here:
     // a plain STA worker + blocking queue matches the previously working
     // thread-per-call behaviour most closely.
-    private static readonly BlockingCollection<ShellRequest> ShellQueue = [];
+    private static readonly BlockingCollection<ShellRequest> ShellQueue = new(8);
     private static readonly Thread SelectionWorker = CreateSelectionWorker();
 
     // v5.6.9: the same worker also answers "which item is under this screen point" for the mouse's
     // middle button, so the queue carries both kinds of request.
-    private abstract class ShellRequest
+    internal abstract class ShellRequest
     {
-        public readonly ManualResetEventSlim Done = new(false);
+        private readonly ManualResetEventSlim _done = new(false);
+        private volatile bool _expired;
+
+        public bool Expired => _expired;
+
+        public bool Submit(int timeoutMs) => SubmitTo(ShellQueue, timeoutMs);
+
+        internal bool SubmitTo(BlockingCollection<ShellRequest> queue, int timeoutMs)
+        {
+            if (!queue.TryAdd(this))
+                return false;
+            if (_done.Wait(timeoutMs))
+                return true;
+
+            // A running COM call cannot be aborted. Skip queued requests and
+            // stop a late folder scan before it changes Explorer's selection.
+            _expired = true;
+            return false;
+        }
 
         public abstract void Run();
 
@@ -469,7 +500,8 @@ internal static class QuickLookNext
         {
             try
             {
-                Run();
+                if (!Expired)
+                    Run();
             }
             catch (Exception e)
             {
@@ -477,7 +509,7 @@ internal static class QuickLookNext
             }
             finally
             {
-                Done.Set();
+                _done.Set();
             }
         }
     }
@@ -486,7 +518,14 @@ internal static class QuickLookNext
     {
         public string Result;
 
-        public override void Run() => Result = ReadSelectionCore();
+        public override void Run()
+        {
+            var path = ReadSelectionCore() ?? string.Empty;
+            if (path.Length > 2 && path[0] == '"' && path[^1] == '"')
+                path = path[1..^1];
+            if (!Expired)
+                Result = ResolveShortcut(path);
+        }
     }
 
     private sealed class ItemAtPointRequest : ShellRequest
@@ -513,7 +552,7 @@ internal static class QuickLookNext
         public bool Moved;
 
         public override void Run() =>
-            Moved = TryMoveSelectionCore(Delta, CurrentFile, out Report, out SelectedPath);
+            Moved = TryMoveSelectionCore(this, Delta, CurrentFile, out Report, out SelectedPath);
     }
 
     private static Thread CreateSelectionWorker()
@@ -537,16 +576,10 @@ internal static class QuickLookNext
     internal static string GetCurrentSelection()
     {
         var request = new SelectionRequest();
-        ShellQueue.Add(request);
-        request.Done.Wait();
+        if (!request.Submit(500))
+            return string.Empty;
 
-        var result = request.Result ?? string.Empty;
-        if (result.Length > 2 && result[0] == '"' && result[^1] == '"')
-        {
-            result = result.Substring(1, result.Length - 2);
-        }
-
-        return ResolveShortcut(result);
+        return request.Result ?? string.Empty;
     }
 
     /// <summary>
@@ -555,11 +588,16 @@ internal static class QuickLookNext
     /// folder windows showing the same names cannot be confused. <paramref name="underCursor"/> is the
     /// window the hook already found under the cursor.
     /// </summary>
-    internal static bool TryGetItemPathAt(int x, int y, IntPtr underCursor, out string path, out string report)
+    internal static bool TryGetItemPathAt(int x, int y, IntPtr underCursor, out string path, out string report, out bool unavailable)
     {
         var request = new ItemAtPointRequest { X = x, Y = y, UnderCursor = underCursor };
-        ShellQueue.Add(request);
-        request.Done.Wait();
+        unavailable = !request.Submit(1000);
+        if (unavailable)
+        {
+            path = string.Empty;
+            report = "shell hit test unavailable";
+            return false;
+        }
 
         path = request.Path ?? string.Empty;
         report = request.Report ?? string.Empty;
@@ -584,7 +622,7 @@ internal static class QuickLookNext
         // The desktop is a folder view as well - its icons are items like any other folder's - but it is
         // not one of ShellWindows' browser windows.
         if (IsDesktopRoot(root))
-            return ReadDesktopItem(hitName, out report);
+            return ReadDesktopItem(hitName, x, y, hitBounds, uiaItemIndex, out report);
 
         var browsers = FindShellBrowsers(out _);
         try
@@ -646,7 +684,8 @@ internal static class QuickLookNext
     /// Virtual desktop items (This PC and the like) have no path and are simply left to Explorer.
     /// </para>
     /// </summary>
-    private static string ReadDesktopItem(string hitName, out string report)
+    private static string ReadDesktopItem(string hitName, int screenX, int screenY,
+        System.Windows.Rect hitBounds, int uiaItemIndex, out string report)
     {
         report = string.Empty;
 
@@ -683,8 +722,96 @@ internal static class QuickLookNext
             }
         }
 
-        report = $"the desktop has no item called \"{hitName}\"";
+        // A display name can identify more than one desktop icon. In particular Explorer hides both
+        // ".docx" and ".pdf", so "paper" names two different files. The desktop is hosted by the same
+        // shell view as a folder, but it is not listed by ShellWindows' normal browser enumeration.
+        // Ask for its desktop browser explicitly and let the folder-view item positions disambiguate it.
+        var resolution = string.Empty;
+
+        // The desktop browser registration can miss a request while Explorer is updating it. A small,
+        // bounded retry avoids giving the middle click back for an otherwise resolvable display name.
+        for (var attempt = 0; attempt < 3; attempt++)
+        {
+            var resolved = ReadDesktopItemAtPoint(hitName, screenX, screenY, hitBounds, uiaItemIndex,
+                out var attemptResolution);
+            if (!string.IsNullOrEmpty(attemptResolution))
+                resolution = attemptResolution;
+
+            if (!string.IsNullOrEmpty(resolved))
+            {
+                report = $"hit=\"{hitName}\" on the desktop" +
+                         (string.IsNullOrEmpty(resolution) ? string.Empty : $"; {resolution}");
+                return ResolveShortcut(resolved);
+            }
+
+            if (attempt < 2)
+                System.Threading.Thread.Sleep(20);
+        }
+
+        report = $"the desktop has no unambiguously matched item called \"{hitName}\"" +
+                 (string.IsNullOrEmpty(resolution) ? string.Empty : $"; {resolution}");
         return string.Empty;
+    }
+
+    private static string ReadDesktopItemAtPoint(string hitName, int screenX, int screenY,
+        System.Windows.Rect hitBounds, int uiaItemIndex, out string resolution)
+    {
+        resolution = string.Empty;
+        IShellWindows shellWindows = null;
+        object desktopDispatch = null;
+        IShellBrowser browser = null;
+        var emptyVariant = IntPtr.Zero;
+
+        try
+        {
+            shellWindows = (IShellWindows)Activator.CreateInstance(
+                Type.GetTypeFromCLSID(CLSID_ShellWindows));
+
+            emptyVariant = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(VARIANT)));
+            Marshal.WriteInt16(emptyVariant, 0, 0);
+            Marshal.WriteInt16(emptyVariant, 2, 0);
+            Marshal.WriteInt16(emptyVariant, 4, 0);
+            Marshal.WriteInt16(emptyVariant, 6, 0);
+            Marshal.WriteIntPtr(emptyVariant + 8, IntPtr.Zero);
+            Marshal.WriteIntPtr(emptyVariant + 16, IntPtr.Zero);
+
+            var hr = shellWindows.FindWindowSW(emptyVariant, emptyVariant,
+                SWC_DESKTOP, out _, SWFO_NEEDDISPATCH, out desktopDispatch);
+            if (hr != S_OK || desktopDispatch == null)
+            {
+                resolution = $"the desktop shell route returned 0x{hr:X8}";
+                return string.Empty;
+            }
+
+            var provider = (IServiceProvider)desktopDispatch;
+            var browserIid = IID_IShellBrowser;
+            hr = provider.QueryService(ref browserIid, ref browserIid, out browser);
+            if (hr != S_OK || browser == null)
+            {
+                resolution = $"the desktop shell did not provide a folder browser (0x{hr:X8})";
+                return string.Empty;
+            }
+
+            return ReadItemPathByName(browser, hitName, screenX, screenY, hitBounds, uiaItemIndex,
+                out _, out _, out resolution);
+        }
+        catch (Exception e)
+        {
+            Debug.WriteLine(e);
+            resolution = $"the desktop shell route failed: {e.GetBaseException().Message}";
+            return string.Empty;
+        }
+        finally
+        {
+            if (browser != null)
+                Marshal.ReleaseComObject(browser);
+            if (desktopDispatch != null)
+                Marshal.ReleaseComObject(desktopDispatch);
+            if (shellWindows != null)
+                Marshal.ReleaseComObject(shellWindows);
+            if (emptyVariant != IntPtr.Zero)
+                Marshal.FreeHGlobal(emptyVariant);
+        }
     }
 
     private static bool IsWindowUnderPoint(IntPtr browserWindow, IntPtr root)
@@ -709,15 +836,13 @@ internal static class QuickLookNext
         itemCount = 0;
         folderPath = string.Empty;
         resolution = string.Empty;
-        IntPtr psvPtr = IntPtr.Zero;
         IShellView view = null;
 
         try
         {
-            if (browser.QueryActiveShellView(out psvPtr) != S_OK || psvPtr == IntPtr.Zero)
+            if (browser.QueryActiveShellView(out view) != S_OK || view == null)
                 return string.Empty;
 
-            view = (IShellView)Marshal.GetObjectForIUnknown(psvPtr);
             if (view is not IFolderView folderView)
                 return string.Empty;
 
@@ -725,6 +850,22 @@ internal static class QuickLookNext
                 return string.Empty;
 
             folderPath = FolderPath(folderView);
+
+            // Explorer can virtualize rows. A numeric AutomationId is only a hint:
+            // verify the item in this view and keep position matching for collisions.
+            var itemName = uiaItemIndex >= 0 && uiaItemIndex < itemCount
+                ? ItemName(folderView, uiaItemIndex)
+                : null;
+            if (IsUniqueLocalHit(folderPath, itemName, hitName))
+            {
+                var candidate = ItemFileSystemPath(folderView, uiaItemIndex);
+                if (string.Equals(Path.GetDirectoryName(candidate), folderPath, StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(Path.GetFileName(candidate), itemName, StringComparison.OrdinalIgnoreCase))
+                {
+                    resolution = $"verified view item {uiaItemIndex}";
+                    return candidate;
+                }
+            }
 
             var names = new string[itemCount];
             for (var i = 0; i < itemCount; i++)
@@ -749,6 +890,38 @@ internal static class QuickLookNext
         }
     }
 
+    internal static bool IsUniqueLocalHit(string folder, string candidate, string label)
+    {
+        if (string.IsNullOrEmpty(folder) || !Path.IsPathFullyQualified(folder) ||
+            !char.IsAsciiLetter(folder[0]) ||
+            MatchItemName(candidate, label) is not (ItemNameMatch.Exact or ItemNameMatch.DisplayName))
+            return false;
+
+        try
+        {
+            if (new DriveInfo(folder[..1]).DriveType != DriveType.Fixed)
+                return false;
+
+            // One local directory listing avoids a cross-process Shell call per item.
+            var found = false;
+            foreach (var entry in Directory.EnumerateFileSystemEntries(folder))
+            {
+                var name = Path.GetFileName(entry);
+                if (MatchItemName(name, label) == ItemNameMatch.None)
+                    continue;
+                if (found || !string.Equals(name, candidate, StringComparison.OrdinalIgnoreCase))
+                    return false;
+                found = true;
+            }
+
+            return found;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            return false;
+        }
+    }
+
     /// <summary>
     /// v6.1.3: Explorer hides known extensions, so "paper.docx" and "paper.pdf" are both reported as
     /// "paper". When the name alone cannot tell them apart, compare the mouse position with the cells the
@@ -764,40 +937,28 @@ internal static class QuickLookNext
         var candidates = new List<int>();
         for (var i = 0; i < names.Count; i++)
         {
-            if (MatchItemName(names[i], hitName) is ItemNameMatch.DisplayName or ItemNameMatch.TruncatedLabel)
+            if (MatchItemName(names[i], hitName) != ItemNameMatch.None)
                 candidates.Add(i);
         }
 
         if (candidates.Count < 2)
             return -1;
 
-        // The accessibility tree gives the row directly in Explorer's list/details views, where
-        // GetItemPosition is unavailable. Verify it against the name before trusting the index.
-        if (uiaItemIndex >= 0 && uiaItemIndex < names.Count &&
-            MatchItemName(names[uiaItemIndex], hitName) != ItemNameMatch.None)
-        {
-            report = $"the ambiguous display name was resolved by accessibility item {uiaItemIndex} " +
-                     $"to \"{names[uiaItemIndex]}\"";
-            return uiaItemIndex;
-        }
-
-        if (view.GetWindow(out var viewWindow) != S_OK || viewWindow == IntPtr.Zero)
-        {
-            report = "the view did not report its window";
-            return -1;
-        }
-
         var screenPositions = new List<(int Index, int X, int Y)>();
-        foreach (var index in candidates)
+        if (view.GetWindow(out var viewWindow) == S_OK && viewWindow != IntPtr.Zero)
         {
-            if (TryGetItemScreenPosition(folderView, index, viewWindow, out var x, out var y))
-                screenPositions.Add((index, x, y));
+            foreach (var index in candidates)
+            {
+                if (TryGetItemScreenPosition(folderView, index, viewWindow, out var x, out var y))
+                    screenPositions.Add((index, x, y));
+            }
         }
 
         // Details/list views do not implement GetSpacing. The exact cell test is therefore only a fast
         // path; when spacing is unavailable, the item's accessibility rectangle and the view's item
         // positions still identify the row or icon that was pressed.
-        if (folderView.GetSpacing(out var spacing) == S_OK && spacing.X > 0 && spacing.Y > 0)
+        if (screenPositions.Count == candidates.Count &&
+            folderView.GetSpacing(out var spacing) == S_OK && spacing.X > 0 && spacing.Y > 0)
         {
             var inside = -1;
             foreach (var position in screenPositions)
@@ -807,8 +968,8 @@ internal static class QuickLookNext
                 {
                     if (inside >= 0)
                     {
-                        report = "the mouse position falls inside more than one item cell";
-                        return -1;
+                        inside = -1;
+                        break;
                     }
 
                     inside = position.Index;
@@ -822,9 +983,18 @@ internal static class QuickLookNext
             }
         }
 
-        if (screenPositions.Count < 2)
+        if (screenPositions.Count < candidates.Count)
         {
-            report = "the view did not report the positions of both matching items";
+            var accessibleItem = PickAccessibilityCandidate(names, hitName, uiaItemIndex);
+            if (accessibleItem >= 0)
+            {
+                report = "the view did not report both item positions; the ambiguous display name was " +
+                         $"resolved by accessibility item {accessibleItem} to \"{names[accessibleItem]}\"";
+                return accessibleItem;
+            }
+
+            report = "the view did not report the positions of both matching items, and accessibility " +
+                     $"item {uiaItemIndex} could not identify one";
             return -1;
         }
 
@@ -834,14 +1004,53 @@ internal static class QuickLookNext
         var boundsX = hitBounds.IsEmpty ? screenX : hitBounds.X;
         var boundsY = hitBounds.IsEmpty ? screenY : hitBounds.Y;
 
+        var nearest = PickCandidateNearestToPoint(
+            screenPositions, boundsX, boundsY,
+            out var nearestDistance, out var secondDistance);
+        if (nearest >= 0)
+        {
+            report = $"the ambiguous display name was resolved by item position to \"{names[nearest]}\" " +
+                     $"(distance²={nearestDistance}/{secondDistance})";
+            return nearest;
+        }
+
+        // A folder and a ZIP can share the same visible name ("附件1-4" and "附件1-4.zip").
+        // Explorer's accessibility index is useful for details view rows, but it is not
+        // guaranteed to use the same order as IFolderView when icons are sorted or grouped.
+        // The pressed item's screen position above is the stronger identity; only use the
+        // accessibility index when coordinates could not distinguish the candidates.
+        var fallbackItem = PickAccessibilityCandidate(names, hitName, uiaItemIndex);
+        if (fallbackItem >= 0)
+        {
+            report = $"the ambiguous display name was resolved by accessibility item {fallbackItem} " +
+                     $"to \"{names[fallbackItem]}\" after item positions were ambiguous";
+            return fallbackItem;
+        }
+
+        report = "the ambiguous display name matched, but the pressed icon/row was not unambiguous " +
+                 $"(distance²={nearestDistance}/{secondDistance})";
+        return -1;
+    }
+
+    /// <summary>
+    /// Selects the candidate whose shell-view anchor is nearest to the accessibility bounds
+    /// of the item actually pressed. A small unambiguous margin prevents an odd view from
+    /// turning this into another guess.
+    /// </summary>
+    internal static int PickCandidateNearestToPoint(
+        IReadOnlyList<(int Index, int X, int Y)> positions,
+        double pointX, double pointY,
+        out long nearestDistance, out long secondDistance)
+    {
         var nearest = -1;
         var second = -1;
-        var nearestDistance = long.MaxValue;
-        var secondDistance = long.MaxValue;
-        foreach (var position in screenPositions)
+        nearestDistance = long.MaxValue;
+        secondDistance = long.MaxValue;
+
+        foreach (var position in positions)
         {
-            var dx = boundsX - position.X;
-            var dy = boundsY - position.Y;
+            var dx = pointX - position.X;
+            var dy = pointY - position.Y;
             var distance = (long)(dx * dx + dy * dy);
 
             if (distance < nearestDistance)
@@ -858,16 +1067,24 @@ internal static class QuickLookNext
             }
         }
 
-        if (nearest >= 0 && second >= 0 && secondDistance - nearestDistance >= 16)
-        {
-            report = $"the ambiguous display name was resolved by item position to \"{names[nearest]}\" " +
-                     $"(distance²={nearestDistance}/{secondDistance})";
-            return nearest;
-        }
+        return nearest >= 0 && second >= 0 && secondDistance - nearestDistance >= 16
+            ? nearest
+            : -1;
+    }
 
-        report = "the ambiguous display name matched, but the pressed icon/row was not unambiguous " +
-                 $"(distance²={nearestDistance}/{secondDistance})";
-        return -1;
+    /// <summary>
+    /// Resolves an ambiguous hit with Explorer's accessibility item index when the shell view cannot
+    /// report enough item positions. The index is accepted only when it names one of the matching items.
+    /// </summary>
+    internal static int PickAccessibilityCandidate(
+        IReadOnlyList<string> names, string hitName, int uiaItemIndex)
+    {
+        if (uiaItemIndex < 0 || uiaItemIndex >= names.Count)
+            return -1;
+
+        return MatchItemName(names[uiaItemIndex], hitName) != ItemNameMatch.None
+            ? uiaItemIndex
+            : -1;
     }
 
     private static bool TryGetItemScreenPosition(IFolderView folderView, int index, IntPtr viewWindow,
@@ -936,7 +1153,7 @@ internal static class QuickLookNext
         // display-name match.
         if (hitName.Length > itemName.Length &&
             hitName.StartsWith(itemName, StringComparison.OrdinalIgnoreCase) &&
-            !char.IsLetterOrDigit(hitName[itemName.Length]))
+            char.IsWhiteSpace(hitName[itemName.Length]))
         {
             return ItemNameMatch.RowPrefix;
         }
@@ -946,8 +1163,20 @@ internal static class QuickLookNext
         // stripping the extension from both - is what makes this work for names that carry dots of their
         // own: a long name like "产品需求文档 v2.1 评审版 最终稿.png" is reported without its extension, and
         // stripping "the extension" from that report would cut it at the last dot and lose the match.
-        if (string.Equals(Path.GetFileNameWithoutExtension(itemName), hitName, StringComparison.OrdinalIgnoreCase))
+        var displayName = Path.GetFileNameWithoutExtension(itemName);
+        if (string.Equals(displayName, hitName, StringComparison.OrdinalIgnoreCase))
             return ItemNameMatch.DisplayName;
+
+        // Details rows can start with the same extensionless label for several files.
+        // Keep all of those candidates so the pressed row can resolve the collision.
+        if (displayName.Length > 0 && hitName.Length > displayName.Length + 1 &&
+            hitName.StartsWith(displayName, StringComparison.OrdinalIgnoreCase) &&
+            (hitName[displayName.Length] == '\t' ||
+             (char.IsWhiteSpace(hitName[displayName.Length]) &&
+              char.IsWhiteSpace(hitName[displayName.Length + 1]))))
+        {
+            return ItemNameMatch.RowPrefix;
+        }
 
         var label = TrimEllipsis(hitName);
         if (label.Length >= 8 && label.Length < itemName.Length &&
@@ -968,51 +1197,27 @@ internal static class QuickLookNext
     }
 
     /// <summary>
-    /// The index of the item a reported name belongs to, or -1. A truncated label and a hidden-extension
-    /// display name only count when they match exactly one item: several files can share the visible
-    /// beginning of a long name, and "paper.docx" and "paper.pdf" are both reported as "paper" - in
-    /// either case previewing the wrong one would be worse than doing nothing.
+    /// The index of the item a reported name belongs to, or -1 when the name matches more than one item.
+    /// Explorer can report one visible name for several entries: "paper.docx" and "paper.pdf" are both
+    /// "paper", while a folder "attachments" and "attachments.zip" are both "attachments". Even an exact
+    /// folder name is therefore ambiguous in the second case; the caller resolves it from the pressed
+    /// item's screen position instead of guessing from item order.
     /// </summary>
     internal static int FindItemIndex(IReadOnlyList<string> itemNames, string hitName)
     {
-        var displayName = -1;
-        var displayNameMatches = 0;
-        var rowPrefix = -1;
-        var truncated = -1;
-        var truncatedMatches = 0;
+        var matchedIndex = -1;
+        var matchCount = 0;
 
         for (var i = 0; i < itemNames.Count; i++)
         {
-            switch (MatchItemName(itemNames[i], hitName))
-            {
-                case ItemNameMatch.Exact:
-                    return i;
+            if (MatchItemName(itemNames[i], hitName) == ItemNameMatch.None)
+                continue;
 
-                case ItemNameMatch.DisplayName:
-                    displayNameMatches++;
-                    if (displayName < 0)
-                        displayName = i;
-                    break;
-
-                case ItemNameMatch.RowPrefix when rowPrefix < 0:
-                    rowPrefix = i;
-                    break;
-
-                case ItemNameMatch.TruncatedLabel:
-                    truncatedMatches++;
-                    if (truncated < 0)
-                        truncated = i;
-                    break;
-            }
+            matchedIndex = i;
+            matchCount++;
         }
 
-        if (displayName >= 0 && displayNameMatches == 1)
-            return displayName;
-
-        if (rowPrefix >= 0)
-            return rowPrefix;
-
-        return truncatedMatches == 1 ? truncated : -1;
+        return matchCount == 1 ? matchedIndex : -1;
     }
 
     /// <summary>
@@ -1086,19 +1291,26 @@ internal static class QuickLookNext
 
     private static string ShellItemPath(IntPtr shellItem)
     {
+        IShellItem item = null;
         try
         {
-            var item = (IShellItem)Marshal.GetObjectForIUnknown(shellItem);
-            if (item.GetDisplayName(SIGDN_FILESYSPATH, out var namePtr) != S_OK || namePtr == IntPtr.Zero)
+            item = (IShellItem)Marshal.GetObjectForIUnknown(shellItem);
+            if (item.GetDisplayName(SIGDN_FILESYSPATH, out var path) != S_OK || string.IsNullOrEmpty(path))
                 return string.Empty;
 
             // A shortcut is previewed through its target, the same as the Space key does with a selection.
-            return ResolveShortcut(Marshal.PtrToStringUni(namePtr) ?? string.Empty);
+            return ResolveShortcut(path);
         }
         catch (Exception e)
         {
             Debug.WriteLine(e);
             return string.Empty;
+        }
+        finally
+        {
+            // The caller owns the original pointer. Release only our wrapper here.
+            if (item != null)
+                Marshal.ReleaseComObject(item);
         }
     }
 
@@ -1177,14 +1389,16 @@ internal static class QuickLookNext
     }
 
     /// <summary>
-    /// The position of a list item in its accessibility container. Explorer's details view does not
-    /// implement IFolderView::GetItemPosition, but its ListItem elements are in the same order as the
-    /// files the folder view enumerates, so this gives the pressed row without relying on coordinates.
+    /// Prefer Explorer's numeric item ID over an ordinal among visible rows. Both
+    /// are hints that must be checked against the Shell view before use.
     /// </summary>
     private static int ReadUiaListItemIndex(System.Windows.Automation.AutomationElement item)
     {
         try
         {
+            if (int.TryParse(item.Current.AutomationId, out var index) && index >= 0)
+                return index;
+
             var walker = System.Windows.Automation.TreeWalker.ControlViewWalker;
             var container = walker.GetParent(item);
 
@@ -1329,16 +1543,10 @@ internal static class QuickLookNext
             {
                 try
                 {
-                    object dispObj = shellWindows.Item(i);
-                    if (dispObj == null)
+                    var browser = GetWindowBrowser((object)shellWindows.Item(i));
+                    if (browser == null)
                         continue;
 
-                    var provider = (IServiceProvider)dispObj;
-                    var browserIid = IID_IShellBrowser;
-                    if (provider.QueryService(ref browserIid, ref browserIid, out var sbPtr) != S_OK)
-                        continue;
-
-                    var browser = (IShellBrowser)Marshal.GetObjectForIUnknown(sbPtr);
                     try
                     {
                         if (browser.GetWindow(out var phwnd) != S_OK)
@@ -1364,7 +1572,7 @@ internal static class QuickLookNext
         }
         finally
         {
-            Marshal.FinalReleaseComObject(shellWindows);
+            Marshal.ReleaseComObject(shellWindows);
         }
 
         return string.Empty;
@@ -1390,9 +1598,10 @@ internal static class QuickLookNext
         var shellWindows = (IShellWindows)Activator.CreateInstance(
             Type.GetTypeFromCLSID(CLSID_ShellWindows));
 
-        var emptyVariant = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(VARIANT)));
+        var emptyVariant = IntPtr.Zero;
         try
         {
+            emptyVariant = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(VARIANT)));
             // vt = VT_EMPTY, everything else zero.
             Marshal.WriteInt16(emptyVariant, 0, 0);
             Marshal.WriteInt16(emptyVariant, 2, 0);
@@ -1402,19 +1611,17 @@ internal static class QuickLookNext
             Marshal.WriteIntPtr(emptyVariant + 16, IntPtr.Zero);
 
             var hr = shellWindows.FindWindowSW(emptyVariant, emptyVariant,
-                SWC_DESKTOP, out var hwnd, SWFO_NEEDDISPATCH, out var dispPtr);
-            if (hr != S_OK || dispPtr == IntPtr.Zero)
+                SWC_DESKTOP, out var hwnd, SWFO_NEEDDISPATCH, out var disp);
+            if (hr != S_OK || disp == null)
                 return string.Empty;
 
-            var disp = Marshal.GetObjectForIUnknown(dispPtr);
             try
             {
                 var provider = (IServiceProvider)disp;
                 var browserIid = IID_IShellBrowser;
-                if (provider.QueryService(ref browserIid, ref browserIid, out var sbPtr) != S_OK)
+                if (provider.QueryService(ref browserIid, ref browserIid, out var browser) != S_OK || browser == null)
                     return string.Empty;
 
-                var browser = (IShellBrowser)Marshal.GetObjectForIUnknown(sbPtr);
                 try
                 {
                     return GetSelectedInternal(browser);
@@ -1432,6 +1639,7 @@ internal static class QuickLookNext
         finally
         {
             Marshal.FreeHGlobal(emptyVariant);
+            Marshal.ReleaseComObject(shellWindows);
         }
     }
 
@@ -1476,19 +1684,17 @@ internal static class QuickLookNext
 
     private static string GetSelectedInternal(IShellBrowser browser)
     {
-        var hrShellView = browser.QueryActiveShellView(out var psvPtr);
-        if (hrShellView != S_OK || psvPtr == IntPtr.Zero)
+        var hrShellView = browser.QueryActiveShellView(out var view);
+        if (hrShellView != S_OK || view == null)
             return string.Empty;
 
-        var view = (IShellView)Marshal.GetObjectForIUnknown(psvPtr);
         try
         {
             var dataObjectIid = IID_IDataObject;
-            var hrItemObject = view.GetItemObject(SVGIO_SELECTION, ref dataObjectIid, out var daoPtr);
-            if (hrItemObject != S_OK || daoPtr == IntPtr.Zero)
+            var hrItemObject = view.GetItemObject(SVGIO_SELECTION, ref dataObjectIid, out var dataObject);
+            if (hrItemObject != S_OK || dataObject == null)
                 return string.Empty;
 
-            var dataObject = (IDataObject)Marshal.GetObjectForIUnknown(daoPtr);
             try
             {
                 return ReadFirstFileFromDataObject(dataObject);
@@ -1557,50 +1763,23 @@ internal static class QuickLookNext
             return path;
 
         var link = new ShellLink();
-        ((IPersistFile)link).Load(path, 0);
-        var sb = new StringBuilder(MaxPath);
-        ((IShellLinkW)link).GetPath(sb, sb.Capacity, out _, 0);
-
-        return sb.Length == 0 ? path : sb.ToString();
+        try
+        {
+            ((IPersistFile)link).Load(path, 0);
+            var sb = new StringBuilder(MaxPath);
+            ((IShellLinkW)link).GetPath(sb, sb.Capacity, out _, 0);
+            return sb.Length == 0 ? path : sb.ToString();
+        }
+        finally
+        {
+            Marshal.ReleaseComObject(link);
+        }
     }
 
     // ---- helpers ----------------------------------------------------------
 
-    private static bool IsCursorActivated(IntPtr hwnd)
-    {
-        var threadId = GetWindowThreadProcessId(hwnd, out _);
-
-        var info = new GUITHREADINFO { cbSize = Marshal.SizeOf<GUITHREADINFO>() };
-        if (!GetGUIThreadInfo(threadId, ref info))
-            return false;
-
-        return info.flags != 0 || info.hwndCaret != IntPtr.Zero;
-    }
-
-    private static bool IsExplorerSearchBoxFocused()
-    {
-        var hwnd = GetFocusedControl();
-        if (hwnd == IntPtr.Zero)
-            return false;
-
-        return GetClassNameString(hwnd) == "Windows.UI.Core.CoreWindow";
-    }
-
-    private static IntPtr GetFocusedControl()
-    {
-        var threadId = GetWindowThreadProcessId(GetForegroundWindow(), out _);
-        if (threadId == 0 || !AttachThreadInput(GetCurrentThreadId(), threadId, true))
-            return IntPtr.Zero;
-
-        try
-        {
-            return GetFocus();
-        }
-        finally
-        {
-            AttachThreadInput(GetCurrentThreadId(), threadId, false);
-        }
-    }
+    private static bool IsExplorerSearchBoxFocused(IntPtr focus) =>
+        focus != IntPtr.Zero && GetClassNameString(focus) == "Windows.UI.Core.CoreWindow";
 
     private static string GetClassNameString(IntPtr hwnd)
     {
@@ -1647,15 +1826,6 @@ internal static class QuickLookNext
     /// </summary>
     [DllImport("user32.dll")]
     private static extern bool ClientToScreen(IntPtr hWnd, ref POINT lpPoint);
-
-    [DllImport("user32.dll")]
-    private static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
-
-    [DllImport("user32.dll")]
-    private static extern IntPtr GetFocus();
-
-    [DllImport("kernel32.dll")]
-    private static extern uint GetCurrentThreadId();
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
     private static extern int GetLongPathName(string lpszShortPath, StringBuilder lpszLongPath, int cchBuffer);
@@ -1766,7 +1936,7 @@ internal static class QuickLookNext
 
         [DispId(9), PreserveSig]
         int FindWindowSW(IntPtr pvarLoc, IntPtr pvarLocRoot, int swClass, out int phwnd,
-            int swfwOptions, out IntPtr ppdispOut);
+            int swfwOptions, [MarshalAs(UnmanagedType.IDispatch)] out object ppdispOut);
 
         [DispId(10), PreserveSig]
         int OnCreated(int lCookie, [In, MarshalAs(UnmanagedType.IUnknown)] object punk);
@@ -1778,7 +1948,7 @@ internal static class QuickLookNext
     [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     private interface IServiceProvider
     {
-        [PreserveSig] int QueryService(ref Guid guidService, ref Guid riid, out IntPtr ppvObject);
+        [PreserveSig] int QueryService(ref Guid guidService, ref Guid riid, out IShellBrowser ppvObject);
     }
 
     [ComImport, Guid("000214E2-0000-0000-C000-000000000046")]
@@ -1812,7 +1982,7 @@ internal static class QuickLookNext
         [PreserveSig]
         int SendControlMsg(uint id, uint uMsg, IntPtr wParam, IntPtr lParam, out IntPtr pret);
 
-        [PreserveSig] int QueryActiveShellView(out IntPtr ppshv);
+        [PreserveSig] int QueryActiveShellView(out IShellView ppshv);
 
         [PreserveSig] int OnViewWindowActive(IntPtr pshv);
 
@@ -1850,7 +2020,7 @@ internal static class QuickLookNext
 
         [PreserveSig] int SelectItem(IntPtr pidlItem, uint uFlags);
 
-        [PreserveSig] int GetItemObject(uint uItem, ref Guid riid, out IntPtr ppv);
+        [PreserveSig] int GetItemObject(uint uItem, ref Guid riid, out IDataObject ppv);
     }
 
     /// <summary>
@@ -1876,7 +2046,7 @@ internal static class QuickLookNext
 
         [PreserveSig] int GetParent(out IntPtr ppsi);
 
-        [PreserveSig] int GetDisplayName(int sigdnName, out IntPtr ppszName);
+        [PreserveSig] int GetDisplayName(int sigdnName, [MarshalAs(UnmanagedType.LPWStr)] out string ppszName);
 
         [PreserveSig] int GetAttributes(uint sfgaoMask, out uint psfgaoAttribs);
 

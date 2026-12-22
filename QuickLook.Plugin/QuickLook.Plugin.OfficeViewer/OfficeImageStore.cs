@@ -10,8 +10,11 @@
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.IO.Compression;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Media.Imaging;
 
 namespace QuickLook.Plugin.OfficeViewer;
@@ -31,6 +34,13 @@ internal static class OfficeImageStore
 {
     /// <summary>A preview never shows more detail than this, whatever the slide or page measures.</summary>
     private const int MaxPixels = 1600;
+
+    /// <summary>
+    /// The original bytes are held in memory before the preview-sized copy is
+    /// encoded. This cap keeps one pathological embedded image from consuming
+    /// the rest of the preview process; the other pictures still render.
+    /// </summary>
+    internal const long MaxSourceImageBytes = 64L * 1024 * 1024;
 
     private const string SessionFolderName = "QuickLookNext-office";
     private const string CacheFolderName = "QuickLookNext-office-cache";
@@ -67,19 +77,25 @@ internal static class OfficeImageStore
     /// ownership rule still holds everywhere.
     /// </para>
     /// </summary>
-    internal static bool TryCloneFiles(string source, string destination)
+    internal static bool TryCloneFiles(string source, string destination,
+        CancellationToken cancellation = default, long remainingBytes = long.MaxValue)
     {
+        if (cancellation.IsCancellationRequested)
+            return false;
         if (string.IsNullOrEmpty(source) || !Directory.Exists(source))
             return true;
 
         try
         {
             Directory.CreateDirectory(destination);
-            foreach (var file in Directory.EnumerateFiles(source))
+            foreach (var file in new DirectoryInfo(source).EnumerateFiles())
             {
-                var target = Path.Combine(destination, Path.GetFileName(file));
-                if (!CreateHardLink(target, file, IntPtr.Zero))
-                    File.Copy(file, target, overwrite: true);
+                if (cancellation.IsCancellationRequested || file.Length > remainingBytes)
+                    return false;
+                remainingBytes -= file.Length;
+                var target = Path.Combine(destination, file.Name);
+                if (!CreateHardLink(target, file.FullName, IntPtr.Zero))
+                    File.Copy(file.FullName, target, overwrite: true);
             }
 
             return true;
@@ -108,10 +124,27 @@ internal static class OfficeImageStore
         {
             Directory.Delete(folder, true);
         }
-        catch (Exception e)
+        catch (DirectoryNotFoundException) { }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
-            // The next preview writes its own folder; a leftover is only disk noise.
-            Debug.WriteLine(e.Message);
+            // The browser can briefly hold a file after navigation stops.
+            _ = RetryCleanupAsync(folder);
+        }
+        catch (Exception e) { Debug.WriteLine(e.Message); }
+    }
+
+    private static async Task RetryCleanupAsync(string folder)
+    {
+        foreach (var delay in new[] { 250, 1000, 4000 })
+        {
+            await Task.Delay(delay).ConfigureAwait(false);
+            try
+            {
+                Directory.Delete(folder, true);
+                return;
+            }
+            catch (DirectoryNotFoundException) { return; }
+            catch (Exception e) { Debug.WriteLine(e.Message); }
         }
     }
 
@@ -217,6 +250,61 @@ internal static class OfficeImageStore
             using var file = File.Create(Path.Combine(folder, name));
             encoder.Save(file);
             return name;
+        }
+        catch (Exception e)
+        {
+            Debug.WriteLine(e.Message);
+            return null;
+        }
+    }
+
+    internal static byte[] ReadEntryBytes(ZipArchiveEntry entry)
+    {
+        if (entry is null || entry.Length > MaxSourceImageBytes)
+            return null;
+
+        try
+        {
+            using var stream = entry.Open();
+            return ReadBounded(stream, entry.Length, MaxSourceImageBytes);
+        }
+        catch (Exception e)
+        {
+            Debug.WriteLine(e.Message);
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Reads an archive entry without trusting either its declared length or
+    /// the stream. A missing or dishonest size can therefore skip that picture
+    /// instead of allocating without a bound.
+    /// </summary>
+    internal static byte[] ReadBounded(
+        Stream stream,
+        long declaredLength,
+        long maxBytes)
+    {
+        if (stream is null || declaredLength < 0 || declaredLength > maxBytes)
+            return null;
+
+        try
+        {
+            var initialCapacity = (int)Math.Min(declaredLength, 1024L * 1024L);
+            using var memory = new MemoryStream(initialCapacity);
+            var buffer = new byte[64 * 1024];
+            long total = 0;
+            int read;
+            while ((read = stream.Read(buffer, 0, buffer.Length)) > 0)
+            {
+                total += read;
+                if (total > maxBytes)
+                    return null;
+
+                memory.Write(buffer, 0, read);
+            }
+
+            return memory.ToArray();
         }
         catch (Exception e)
         {

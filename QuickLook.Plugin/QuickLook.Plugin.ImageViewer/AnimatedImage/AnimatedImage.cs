@@ -24,6 +24,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 
@@ -36,6 +37,8 @@ public class AnimatedImage : Image, IDisposable
 
     private AnimationProvider _animation;
     private bool _disposing;
+    private bool _quiesced;
+    private bool _loadFailureReported;
     private int _loadVersion;
     private CancellationTokenSource _loadCancellation;
 
@@ -55,6 +58,12 @@ public class AnimatedImage : Image, IDisposable
     public event EventHandler ImageLoaded;
 
     public event EventHandler DoZoomToFit;
+
+    /// <summary>
+    /// The selected decoder could not produce an initial frame. The image panel turns this into
+    /// a visible failure card instead of leaving its content area blank.
+    /// </summary>
+    public event EventHandler<ImageLoadFailedEventArgs> ImageLoadFailed;
 
     /// <summary>
     /// v6.1.0: the loaded bitmap changed its own pixel size (the detail reload). The panel
@@ -111,13 +120,52 @@ public class AnimatedImage : Image, IDisposable
         set => SetValue(ContextObjectProperty, value);
     }
 
-    private static void AnimationUriChanged(DependencyObject obj, DependencyPropertyChangedEventArgs ev)
+    private static async void AnimationUriChanged(DependencyObject obj, DependencyPropertyChangedEventArgs ev)
     {
-        if (obj is not AnimatedImage instance)
+        if (obj is not AnimatedImage instance || instance._disposing || instance._quiesced)
             return;
 
-        instance._animation = InitAnimationProvider((Uri)ev.NewValue, instance.Meta, instance.ContextObject);
-        ShowThumbnailAndStartAnimation(instance);
+        try
+        {
+            instance._loadFailureReported = false;
+            var path = instance.AnimationUri?.LocalPath;
+            instance.CancelPendingLoad();
+            var version = ++instance._loadVersion;
+            if (Path.GetExtension(path)?.ToLowerInvariant() is ".jpg" or ".jpeg" or ".jfif" or ".png" or ".apng")
+            {
+                // Large trailers and PNG chunk tables can require several reads. Do not stall the UI
+                // or report a stale failure after the selection has changed.
+                var cancellation = new CancellationTokenSource();
+                instance._loadCancellation = cancellation;
+                var token = cancellation.Token;
+                try
+                {
+                    await Task.Run(() => StaticImageIntegrity.Validate(path, token), token);
+                }
+                catch (Exception) when (token.IsCancellationRequested || version != instance._loadVersion)
+                {
+                    return;
+                }
+                finally
+                {
+                    instance.CompleteLoad(cancellation);
+                }
+                if (instance._disposing || version != instance._loadVersion)
+                    return;
+            }
+            else
+            {
+                StaticImageIntegrity.Validate(path);
+            }
+            instance._animation = InitAnimationProvider(
+                (Uri)ev.NewValue, instance.Meta, instance.ContextObject);
+            ShowThumbnailAndStartAnimation(instance);
+        }
+        catch (Exception e)
+        {
+            ProcessHelper.WriteLog(e.ToString());
+            instance.ReportLoadFailure(e);
+        }
     }
 
     /// <summary>
@@ -134,9 +182,12 @@ public class AnimatedImage : Image, IDisposable
     /// </summary>
     public void Quiesce()
     {
-        if (_disposing)
+        if (_disposing || _quiesced)
             return;
 
+        // Removing the animation clock can synchronously reset the frame
+        // index. Ignore that callback and keep the last visible frame.
+        _quiesced = true;
         _loadVersion++;
         CancelPendingLoad();
         BeginAnimation(AnimationFrameIndexProperty, null);
@@ -146,6 +197,9 @@ public class AnimatedImage : Image, IDisposable
     private static void ShowThumbnailAndStartAnimation(AnimatedImage instance, Size? renderSize = null,
         bool keepView = false)
     {
+        if (instance._animation == null || instance._quiesced || instance._disposing)
+            return;
+
         instance.CancelPendingLoad();
         var cancellation = new CancellationTokenSource();
         instance._loadCancellation = cancellation;
@@ -155,9 +209,13 @@ public class AnimatedImage : Image, IDisposable
         // pixels, so only the initial size is converted here.
         var requestedSize = renderSize ?? InitialDecodeSize(instance);
         var task = instance._animation.GetThumbnail(requestedSize, cancellation.Token);
-        if (task == null) return;
+        if (task == null)
+        {
+            instance.CompleteLoad(cancellation);
+            return;
+        }
 
-        task.ContinueWith(completed => instance.Dispatcher.Invoke(() =>
+        instance.StartDecode(task, cancellation, completed =>
         {
             instance.CompleteLoad(cancellation);
 
@@ -167,7 +225,22 @@ public class AnimatedImage : Image, IDisposable
             if (instance._disposing || version != instance._loadVersion)
                 return;
 
-            if (completed.IsCanceled || completed.IsFaulted)
+            if (completed.IsCanceled)
+                return;
+
+            var hasResult = !completed.IsFaulted && completed.Result != null;
+            if (ImageLoadFailurePolicy.ShouldReportInitialFailure(
+                    instance.Source != null,
+                    instance._animation?.Animator != null,
+                    false,
+                    completed.IsFaulted,
+                    hasResult))
+            {
+                instance.ReportLoadFailure(completed.Exception?.GetBaseException());
+                return;
+            }
+
+            if (completed.IsFaulted)
                 return;
 
             // v5.6.14: a null thumbnail must not wipe a picture that is already on screen. Formats without
@@ -187,8 +260,7 @@ public class AnimatedImage : Image, IDisposable
             // A detail reload keeps the running frame animation rather than restarting it.
             if (!keepView && instance._animation?.Animator is { } animator)
                 instance.BeginAnimation(AnimationFrameIndexProperty, animator);
-        }));
-        task.Start();
+        });
     }
 
     private static Size InitialDecodeSize(AnimatedImage instance)
@@ -206,10 +278,8 @@ public class AnimatedImage : Image, IDisposable
 
     private static void AnimationFrameIndexChanged(DependencyObject obj, DependencyPropertyChangedEventArgs ev)
     {
-        if (obj is not AnimatedImage instance)
-            return;
-
-        if (instance._disposing)
+        if (obj is not AnimatedImage instance || instance._disposing || instance._quiesced ||
+            instance._animation == null)
             return;
 
         instance.CancelPendingLoad();
@@ -218,15 +288,22 @@ public class AnimatedImage : Image, IDisposable
         var version = ++instance._loadVersion;
         var task = instance._animation.GetRenderedFrame((int)ev.NewValue, cancellation.Token);
 
-        task.ContinueWith(completed => instance.Dispatcher.Invoke(() =>
+        instance.StartDecode(task, cancellation, completed =>
         {
             instance.CompleteLoad(cancellation);
 
             if (instance._disposing || version != instance._loadVersion)
                 return;
 
-            if (completed.IsCanceled || completed.IsFaulted)
+            if (completed.IsCanceled)
                 return;
+
+            if (completed.IsFaulted)
+            {
+                if (instance.Source == null)
+                    instance.ReportLoadFailure(completed.Exception?.GetBaseException());
+                return;
+            }
 
             var firstLoad = instance.Source == null;
 
@@ -238,8 +315,27 @@ public class AnimatedImage : Image, IDisposable
                 instance.DoZoomToFit?.Invoke(instance, EventArgs.Empty);
                 instance.ImageLoaded?.Invoke(instance, EventArgs.Empty);
             }
-        }));
-        task.Start();
+        });
+    }
+
+    private void StartDecode(Task<System.Windows.Media.Imaging.BitmapSource> task,
+        CancellationTokenSource cancellation, Action<Task<System.Windows.Media.Imaging.BitmapSource>> publish)
+    {
+        // Queue the result directly from the decoder. A superseded bitmap must
+        // not be retained by a queued dispatcher closure until the UI catches up.
+        _ = task.ContinueWith(completed =>
+        {
+            if (completed.IsFaulted)
+                _ = completed.Exception;
+            if (cancellation.IsCancellationRequested)
+            {
+                // Serialize disposal with Cancel on the owning dispatcher.
+                Dispatcher.InvokeAsync(cancellation.Dispose, System.Windows.Threading.DispatcherPriority.Background);
+                return;
+            }
+            Dispatcher.InvokeAsync(() => publish(completed));
+        }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        task.Start(TaskScheduler.Default);
     }
 
     private void CancelPendingLoad()
@@ -268,6 +364,7 @@ public class AnimatedImage : Image, IDisposable
             : new Size(previous.Width, previous.Height);
 
         instance.Source = source;
+        instance._loadFailureReported = false;
 
         if (source == null || oldSize.IsEmpty)
             return;
@@ -283,6 +380,25 @@ public class AnimatedImage : Image, IDisposable
         instance.SourceSizeChanged?.Invoke(
             instance, new SourceSizeChangedEventArgs(oldSize, newSize));
     }
+
+    private void ReportLoadFailure(Exception exception = null)
+    {
+        if (_disposing || _loadFailureReported || Source != null)
+            return;
+
+        _loadFailureReported = true;
+        ImageLoadFailed?.Invoke(this, new ImageLoadFailedEventArgs(exception));
+    }
+}
+
+public sealed class ImageLoadFailedEventArgs : EventArgs
+{
+    public ImageLoadFailedEventArgs(Exception exception)
+    {
+        Exception = exception;
+    }
+
+    public Exception Exception { get; }
 }
 
 public sealed class SourceSizeChangedEventArgs : EventArgs

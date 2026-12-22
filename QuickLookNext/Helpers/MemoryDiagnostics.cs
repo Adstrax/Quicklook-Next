@@ -104,7 +104,10 @@ internal static class MemoryDiagnostics
     {
         try
         {
-            return Process.GetProcessesByName("msedgewebview2").Length;
+            var processes = Process.GetProcessesByName("msedgewebview2");
+            foreach (var process in processes)
+                process.Dispose();
+            return processes.Length;
         }
         catch
         {

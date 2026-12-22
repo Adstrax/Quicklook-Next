@@ -107,4 +107,27 @@ internal class SelectionSwitchGateTests
         Assert.False(gate.ShouldDispatch(pending, "b.jpg", "a.jpg", 1_000),
             "a selection read cannot reopen or move a closed preview");
     }
+
+    public void SlowShellReadsKeepOnlyTheLatestSuccessor()
+    {
+        var queue = new SelectionReadQueue();
+        Assert.True(queue.Request(1, out var first), "first read starts");
+        Assert.Equal(1, first, "first version");
+        for (int i = 2; i <= 100; i++)
+            Assert.False(queue.Request(i, out _), "no overlapping shell reads");
+        Assert.True(queue.Complete(out var next), "one follow-up");
+        Assert.Equal(100, next, "latest version wins");
+        Assert.False(queue.Complete(out _), "queue drained");
+        Assert.False(queue.Busy, "polling may resume");
+    }
+
+    public void ClosingDropsQueuedSelectionReads()
+    {
+        var queue = new SelectionReadQueue();
+        queue.Request(1, out _);
+        queue.Request(2, out _);
+        queue.ClearPending();
+        Assert.False(queue.Complete(out _), "no stale work after close");
+        Assert.True(queue.Request(3, out _), "new session starts normally");
+    }
 }

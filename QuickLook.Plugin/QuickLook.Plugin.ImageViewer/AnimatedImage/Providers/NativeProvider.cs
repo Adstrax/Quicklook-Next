@@ -41,49 +41,30 @@ internal class NativeProvider : AnimationProvider
 
     public override Task<BitmapSource> GetThumbnail(Size renderSize, CancellationToken cancellationToken)
     {
-        var fullSize = Meta.GetSize();
-        var decodeWidth =
-            (int)Math.Round(Math.Min(Meta.GetSize().Width, Math.Max(1d, Math.Floor(renderSize.Width))));
-        var decodeHeight =
-            (int)Math.Round(Math.Min(Meta.GetSize().Height, Math.Max(1d, Math.Floor(renderSize.Height))));
-        var orientation = Meta.GetOrientation();
-        var rotate = ShouldRotate(orientation);
-
-        // v1.2.13: cache the downscaled decode (small); the full-size wrap is
-        // rebuilt cheaply on a hit, so switching back to an image already
-        // previewed does not re-decode the file.
-        var cacheKey = $"t|{Path}|{decodeWidth}x{decodeHeight}|{(int)orientation}";
-        if (DecodedImageCache.TryGet(cacheKey, out var cachedImg))
-        {
-            return new Task<BitmapSource>(() =>
-            {
-                try
-                {
-                    if (cancellationToken.IsCancellationRequested)
-                        return null;
-
-                    // v6.1.0: the thumbnail keeps its own pixel coordinate space. Scaling it to
-                    // the file's (or the 40 MP cap's) size made WPF lay out and render inside an
-                    // enormous coordinate space, which was the bulk of the large-image peak.
-                    var cachedRotated = ApplyTransformFromExif(cachedImg, orientation);
-
-                    ImageHelper.DpiHack(cachedRotated);
-                    cachedRotated.Freeze();
-
-                    return cancellationToken.IsCancellationRequested ? null : cachedRotated;
-                }
-                catch (Exception e)
-                {
-                    ProcessHelper.WriteLog(e.ToString());
-                    return null;
-                }
-            });
-        }
-
+        // Keep EXIF, file stamps and cache lookups off the dispatcher.
         return new Task<BitmapSource>(() =>
         {
             try
             {
+                if (cancellationToken.IsCancellationRequested)
+                    return null;
+
+                var fullSize = Meta.GetSize();
+                var decodeWidth = (int)Math.Min(fullSize.Width, Math.Max(1d, Math.Floor(renderSize.Width)));
+                var decodeHeight = (int)Math.Min(fullSize.Height, Math.Max(1d, Math.Floor(renderSize.Height)));
+                var orientation = Meta.GetOrientation();
+                var rotate = ShouldRotate(orientation);
+                if (cancellationToken.IsCancellationRequested)
+                    return null;
+
+                string cacheKey = null;
+                if (QuickLook.Plugin.Shared.FileCacheStamp.TryCapture(Path.LocalPath, out var stamp))
+                {
+                    cacheKey = $"t|{Path}|{stamp.Length}|{stamp.LastWriteTimeUtcTicks}|{decodeWidth}x{decodeHeight}|{(int)orientation}";
+                    if (DecodedImageCache.TryGet(cacheKey, out var cached))
+                        return cancellationToken.IsCancellationRequested ? null : cached;
+                }
+
                 // v6.1.0: never run two large decodes at once. A stale decode is discarded by
                 // AnimatedImage, but it still costs memory while it runs.
                 if (!LargeImageDecodeGate.TryEnter(fullSize, cancellationToken, out var gate))
@@ -107,12 +88,12 @@ internal class NativeProvider : AnimationProvider
                     if (cancellationToken.IsCancellationRequested)
                         return null;
 
-                    DecodedImageCache.Add(cacheKey, img);
-
                     var rotated = ApplyTransformFromExif(img, orientation);
 
                     ImageHelper.DpiHack(rotated);
                     rotated.Freeze();
+                    if (cacheKey != null && !cancellationToken.IsCancellationRequested)
+                        DecodedImageCache.Add(cacheKey, rotated);
 
                     return cancellationToken.IsCancellationRequested ? null : rotated;
                 }
@@ -149,13 +130,15 @@ internal class NativeProvider : AnimationProvider
 
     public override Task<BitmapSource> GetRenderedFrame(int index, CancellationToken cancellationToken)
     {
-        var fullSize = Meta.GetSize();
-        var rotate = ShouldRotate(Meta.GetOrientation());
-
         return new Task<BitmapSource>(() =>
         {
             try
             {
+                if (cancellationToken.IsCancellationRequested)
+                    return null;
+                var fullSize = Meta.GetSize();
+                var orientation = Meta.GetOrientation();
+                var rotate = ShouldRotate(orientation);
                 if (!LargeImageDecodeGate.TryEnter(fullSize, cancellationToken, out var gate))
                     return null;
 
@@ -176,7 +159,9 @@ internal class NativeProvider : AnimationProvider
                     img.DecodePixelHeight = (int)(rotate ? decodeSize.Width : decodeSize.Height);
                     img.EndInit();
 
-                    var img2 = ApplyTransformFromExif(img, Meta.GetOrientation());
+                    if (cancellationToken.IsCancellationRequested)
+                        return null;
+                    var img2 = ApplyTransformFromExif(img, orientation);
 
                     ImageHelper.DpiHack(img2);
                     img2.Freeze();

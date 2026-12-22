@@ -42,6 +42,11 @@ namespace QuickLookNext.Helpers;
 /// </summary>
 internal static class WindowPlacement
 {
+    internal static Point CenterOnMonitor(Size sizeDip, DisplayDeviceHelper.ScaleFactor scale, Rect monitorPx)
+        => new(
+            monitorPx.Left + (monitorPx.Width - sizeDip.Width * scale.Horizontal) / 2d,
+            monitorPx.Top + (monitorPx.Height - sizeDip.Height * scale.Vertical) / 2d);
+
     /// <summary>
     /// The pixel location for a window that is being resized to <paramref name="newSizeDip"/>
     /// while it stays on <paramref name="monitorPx"/>. The caller keeps the DIP size; WPF scales it.

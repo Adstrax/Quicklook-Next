@@ -7,6 +7,7 @@
 // the Free Software Foundation, either version 3 of the License, or
 // (at your option) any later version.
 
+using System;
 using System.Collections.Generic;
 
 namespace QuickLook.Plugin.OfficeViewer;
@@ -40,6 +41,14 @@ public sealed class OfficePanelContent
     public string ImageFolder { get; init; }
 
     /// <summary>
+    /// A converter can still produce HTML when a package is damaged so Word
+    /// can show a readable explanation. Presentations use the same signal to
+    /// hand control to the native preview fallback instead of displaying that
+    /// explanation as if the self-rendered page had succeeded.
+    /// </summary>
+    public Exception RenderError { get; init; }
+
+    /// <summary>
     /// v6.1.2: points the same page at a per-preview copy of its pictures. The
     /// cached object stays owned by the cache; the returned object is owned by
     /// the panel and follows the normal cleanup path.
@@ -50,5 +59,6 @@ public sealed class OfficePanelContent
         Navigation = Navigation,
         SelectedIndex = SelectedIndex,
         ImageFolder = imageFolder,
+        RenderError = RenderError,
     };
 }

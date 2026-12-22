@@ -9,9 +9,10 @@
  * - SVG content is obtained via chrome.webview.hostObjects.external.GetSvgContent()
  *
  * Features:
- * - Fit SVG to window with no upscaling
- * - Mouse wheel zoom in/out (with smooth animation)
- * - Double-click to fit SVG to window
+ * - Fit ordinary SVGs to the window
+ * - Fit long SVGs by their short axis and keep the long axis scrollable
+ * - Mouse wheel zoom in/out anywhere in the container (with smooth animation)
+ * - Double-click anywhere in the container to fit SVG to window
  * - Mouse drag to pan (only when SVG is larger than the container)
  * - Pan is limited to visible overflow area
  * - Handles SVGs with or without width/height/viewBox attributes
@@ -31,6 +32,7 @@ class SvgViewer {
         this.viewBoxWidth = null;
         this.viewBoxHeight = null;
         this.svgElement = null;
+        this.container = document.getElementById('svgContainer');
         this.wrapper = document.getElementById('svgWrapper');
         this.transitionEnabled = false;
 
@@ -92,9 +94,18 @@ class SvgViewer {
     computeBaseScale() {
         if (!this.viewBoxWidth || !this.viewBoxHeight) return 1;
 
-        const wrapperRect = document.getElementById('svgContainer').getBoundingClientRect();
-        const scaleX = wrapperRect.width / this.viewBoxWidth;
-        const scaleY = wrapperRect.height / this.viewBoxHeight;
+        const containerRect = this.container.getBoundingClientRect();
+        const scaleX = containerRect.width / this.viewBoxWidth;
+        const scaleY = containerRect.height / this.viewBoxHeight;
+
+        // Long images follow the same rule as the bitmap viewer: fill the short
+        // axis and let the long axis overflow so it can be panned. A 1800x120
+        // strip should remain readable instead of shrinking to fit both axes.
+        const aspectRatio = Math.max(this.viewBoxWidth, this.viewBoxHeight) /
+            Math.min(this.viewBoxWidth, this.viewBoxHeight);
+        if (aspectRatio >= 3) {
+            return this.viewBoxWidth >= this.viewBoxHeight ? scaleY : scaleX;
+        }
 
         return Math.min(scaleX, scaleY, 1); // Never upscale by default
     }
@@ -166,8 +177,8 @@ class SvgViewer {
             e.preventDefault();
         });
 
-        // Zoom with mouse wheel
-        this.wrapper.addEventListener("wheel", (e) => {
+        // Zoom with mouse wheel anywhere in the container (not only over the SVG)
+        this.container.addEventListener("wheel", (e) => {
             this.enableTransition();
             e.preventDefault();
             if (e.deltaY < 0) {
@@ -182,14 +193,14 @@ class SvgViewer {
             this.updateTransform();
         }, { passive: false });
 
-        // Double click to fit
-        this.wrapper.addEventListener('dblclick', () => {
+        // Double click to fit anywhere in the container
+        this.container.addEventListener('dblclick', () => {
             this.enableTransition();
             this.fitToWindow();
         });
 
         // Start pan on mouse down
-        this.wrapper.addEventListener('mousedown', (e) => {
+        this.container.addEventListener('mousedown', (e) => {
             // Only left mouse button
             if (e.button !== 0) return;
 
@@ -258,7 +269,7 @@ class SvgViewer {
             if (!this.svgElement ||
                 this.svgElement.nodeName === 'parsererror' ||
                 doc.getElementsByTagName('parsererror').length > 0) {
-                this.showFailure();
+                await this.showFailure();
                 return;
             }
 
@@ -272,20 +283,36 @@ class SvgViewer {
             this.bindEvents();
             this.updateTransform();
         } catch (error) {
-            this.showFailure(error);
+            await this.showFailure(error);
         }
     }
 
-    showFailure(error) {
+    async showFailure(error) {
+        let fileName = '';
+        try {
+            const path = await chrome.webview.hostObjects.external.GetPath();
+            fileName = String(path).split(/[\\/]/).pop();
+        } catch {
+            // The file name is only extra context; the failure still has to show.
+        }
+
         if (!document.getElementById('__quicklook_svg_error')) {
             const message = document.createElement('div');
             message.id = '__quicklook_svg_error';
-            message.textContent = 'This SVG could not be rendered.' +
+            const title = document.createElement('strong');
+            title.textContent = 'SVG preview failed';
+            const detail = document.createElement('span');
+            detail.textContent = (fileName ? fileName + '\n' : '') +
+                'The file is not valid SVG/XML and cannot be rendered.' +
                 (error && error.message ? '\n' + error.message : '');
             message.style.cssText =
-                'position:fixed;inset:0;display:flex;align-items:center;justify-content:center;' +
-                'padding:32px;font:14px/1.6 "Segoe UI",sans-serif;color:#888;text-align:center;' +
+                'position:fixed;inset:0;display:flex;flex-direction:column;gap:10px;' +
+                'align-items:center;justify-content:center;' +
+                'padding:32px;font:14px/1.6 "Segoe UI",sans-serif;color:#aaa;text-align:center;' +
                 'white-space:pre-wrap;pointer-events:none;';
+            title.style.color = '#f0a44b';
+            message.appendChild(title);
+            message.appendChild(detail);
             document.body.appendChild(message);
         }
 

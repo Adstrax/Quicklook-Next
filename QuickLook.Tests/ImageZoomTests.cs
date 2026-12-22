@@ -16,6 +16,7 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 using QuickLook.Common.Helpers;
+using System.Windows;
 using System;
 
 namespace QuickLook.Tests;
@@ -27,6 +28,16 @@ namespace QuickLook.Tests;
 /// </summary>
 internal class ImageZoomTests
 {
+    public void SmallImagesHaveAReadablePreviewAndKeepTheirAspectRatio()
+    {
+        Assert.Equal(new Size(360, 240), ImageZoom.EnlargeSmallPreview(new Size(150, 100)),
+            "a small landscape image opens larger");
+        Assert.Equal(new Size(180, 240), ImageZoom.EnlargeSmallPreview(new Size(75, 100)),
+            "the equivalent portrait preview stays portrait");
+        Assert.Equal(new Size(280, 616), ImageZoom.EnlargeSmallPreview(new Size(280, 616)),
+            "a larger narrow image keeps its fitted dimensions");
+    }
+
     public void AStepIsTheSameRatioWhereverItStarts()
     {
         Assert.True(Math.Abs(ImageZoom.Step(1d, 1) - 1.1d) < 0.0001, "one notch from 100%");
@@ -113,6 +124,47 @@ internal class ImageZoomTests
             "a horizontal long image fits the viewport height");
         Assert.True(landscape.Width * landscapeFit > viewport.Width,
             "and overflows horizontally so it can scroll");
+    }
+
+    public void AThinStripScrollsOnlyWhenItsLongAxisActuallyOverflows()
+    {
+        var compact = new System.Windows.Size(248, 63);
+        var compactViewport = new System.Windows.Size(983, 250);
+        var compactZoom = ImageZoom.ImageFitFactor(compactViewport, compact);
+
+        Assert.False(
+            ImageZoom.HasLongAxisOverflow(compactViewport, compact, compactZoom),
+            "a fully visible thin strip leaves the wheel available for zooming");
+
+        var tall = new System.Windows.Size(68, 800);
+        var tallViewport = new System.Windows.Size(461, 832);
+        var tallZoom = ImageZoom.ImageFitFactor(tallViewport, tall);
+
+        Assert.True(
+            ImageZoom.HasLongAxisOverflow(tallViewport, tall, tallZoom),
+            "a tall strip that cannot all fit remains wheel-scrollable");
+        Assert.False(
+            ImageZoom.HasLongAxisOverflow(tallViewport, new System.Windows.Size(800, 600), 1d),
+            "ordinary images do not use long-image wheel handling");
+    }
+
+    public void AutomaticFitCanExceedTheManualZoomLimitForAThinImage()
+    {
+        const double fitFactor = 12.75d;
+
+        var fitted = ImageZoom.LimitZoom(
+            fitFactor, 0.1d, 8d, fitFactor);
+        var zoomingOut = ImageZoom.LimitZoom(
+            11.5d, 0.1d, 8d, fitFactor);
+        var zoomingIn = ImageZoom.LimitZoom(
+            20d, 0.1d, 8d, fitFactor);
+
+        Assert.Equal(fitFactor, fitted,
+            "a thin image can fill its short edge above the manual zoom cap");
+        Assert.Equal(11.5d, zoomingOut,
+            "wheel zoom can leave the fit smoothly instead of jumping down to 8x");
+        Assert.Equal(fitFactor, zoomingIn,
+            "beyond the fit there is no useful headroom for this already enlarged strip");
     }
 
     public void InitialLongImageDecodeKeepsTheOriginalAspectRatio()

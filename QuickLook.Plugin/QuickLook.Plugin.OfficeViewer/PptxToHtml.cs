@@ -54,17 +54,26 @@ internal static class PptxToHtml
     private static readonly XNamespace R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
     private static readonly XNamespace C = "http://schemas.openxmlformats.org/drawingml/2006/chart";
     private static readonly XNamespace Dsp = "http://schemas.microsoft.com/office/drawing/2008/diagram";
+    private static readonly XNamespace Dgm = "http://schemas.openxmlformats.org/drawingml/2006/diagram";
     private static readonly XNamespace Rel =
         "http://schemas.openxmlformats.org/package/2006/relationships";
 
-    internal static OfficePanelContent Convert(string path, string imageFolder, string imageHost)
+    internal static OfficePanelContent Convert(string path, string imageFolder, string imageHost,
+        CancellationToken cancellation = default)
     {
+        cancellation.ThrowIfCancellationRequested();
         try
         {
             using var archive = ZipFile.OpenRead(path);
             var presentation = ReadXml(archive, "ppt/presentation.xml");
             if (presentation?.Root is null)
-                return Failure("Not a valid PowerPoint presentation (ppt/presentation.xml is missing).");
+            {
+                return Failure(
+                    path,
+                    "Not a valid PowerPoint presentation.",
+                    new InvalidDataException("ppt/presentation.xml is missing."),
+                    imageFolder);
+            }
 
             var presRels = ReadRels(archive, "ppt/_rels/presentation.xml.rels");
             var sldSz = presentation.Root.Element(P + "sldSz");
@@ -82,6 +91,7 @@ internal static class PptxToHtml
             {
                 foreach (var sldId in sldIdLst.Elements(P + "sldId"))
                 {
+                    cancellation.ThrowIfCancellationRequested();
                     if (++count > MaxSlides)
                         break;
 
@@ -143,14 +153,36 @@ internal static class PptxToHtml
                 ImageFolder = imageFolder,
             };
         }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+        {
+            throw;
+        }
         catch (Exception e)
         {
             Debug.WriteLine(e);
-            return Failure("This PowerPoint presentation cannot be read: " + WebUtility.HtmlEncode(e.Message));
+            return Failure(
+                path,
+                "This PowerPoint presentation cannot be read.",
+                e,
+                imageFolder);
         }
     }
 
-    private static OfficePanelContent Failure(string html) => new() { Html = ErrorHtml(html) };
+    private static OfficePanelContent Failure(
+        string path,
+        string title,
+        Exception error,
+        string imageFolder) =>
+        new()
+        {
+            Html = OfficeErrorPage.BuildForFile(
+                path,
+                title,
+                OfficeFailureDetails.Describe(error),
+                "#F3F3F3"),
+            ImageFolder = imageFolder,
+            RenderError = error,
+        };
 
     /// <summary>
     /// One slide: the master and layout come first (background and design), then the slide's own shapes.
@@ -167,18 +199,8 @@ internal static class PptxToHtml
         var cSld = slide.Root.Element(P + "cSld");
         var rels = ReadRels(archive, RelsPathFor(slidePath));
 
-        var layoutPath = TargetOf(rels, "slideLayout");
-        var layout = layoutPath is null ? null : ReadXml(archive, layoutPath);
-        var layoutRels = layoutPath is null
-            ? new Dictionary<string, string>()
-            : ReadRels(archive, RelsPathFor(layoutPath));
-        var masterPath = TargetOf(layoutRels, "slideMaster");
-        var master = masterPath is null ? null : ReadXml(archive, masterPath);
-        var masterRels = masterPath is null
-            ? new Dictionary<string, string>()
-            : ReadRels(archive, RelsPathFor(masterPath));
-        var layoutPlaceholders = PlaceholderShapes(layout?.Root?.Element(P + "cSld")?.Element(P + "spTree"));
-        var masterPlaceholders = PlaceholderShapes(master?.Root?.Element(P + "cSld")?.Element(P + "spTree"));
+        var (layout, layoutRels, layoutPlaceholders) = context.Design(TargetOf(rels, "slideLayout"));
+        var (master, masterRels, masterPlaceholders) = context.Design(TargetOf(layoutRels, "slideMaster"));
         var slidePlaceholders = layoutPlaceholders.Concat(masterPlaceholders).ToArray();
 
         var background = BackgroundCss(cSld, rels, context)
@@ -939,6 +961,15 @@ internal static class PptxToHtml
                 if (smartArt.Length > 0)
                     return $"<div class=\"shape smartart\" style=\"{style}\">{smartArt}</div>";
             }
+
+            var dataPath = TargetOf(rels, "diagramData");
+            if (dataPath is not null)
+            {
+                var data = ReadXml(context.Archive, dataPath);
+                var fallback = SmartArtDataToHtml(data, position.Value);
+                if (fallback.Length > 0)
+                    return $"<div class=\"shape smartart\" style=\"{style}\">{fallback}</div>";
+            }
         }
 
         var label = uri.Contains("chart", StringComparison.OrdinalIgnoreCase) ? "Chart"
@@ -1030,7 +1061,64 @@ internal static class PptxToHtml
         return sb.ToString();
     }
 
+    private static string SmartArtDataToHtml(
+        XDocument data,
+        (double Left, double Top, double Width, double Height) position)
+    {
+        var labels = data?.Root?.Descendants(Dgm + "pt")
+            .Where(point =>
+                string.Equals(
+                    (string)point.Attribute("type"),
+                    "node",
+                    StringComparison.OrdinalIgnoreCase))
+            .Select(point => string.Concat(
+                point.Descendants(A + "t").Select(text => text.Value)).Trim())
+            .Where(text => text.Length > 0)
+            .Distinct(StringComparer.Ordinal)
+            .Take(24)
+            .ToArray() ?? [];
+        if (labels.Length == 0)
+            return string.Empty;
+
+        var columns = labels.Length switch
+        {
+            <= 3 => labels.Length,
+            <= 8 => 2,
+            _ => 3,
+        };
+        var sb = new StringBuilder();
+        sb.Append("<div class=\"smartart-data\" style=\"grid-template-columns:")
+          .Append($"repeat({columns},minmax(0,1fr))")
+          .Append(";width:")
+          .Append(position.Width.ToString("0.###", CultureInfo.InvariantCulture))
+          .Append("px;height:")
+          .Append(position.Height.ToString("0.###", CultureInfo.InvariantCulture))
+          .Append("px\">");
+        foreach (var label in labels)
+        {
+            sb.Append("<div class=\"smartart-data-card\">")
+              .Append(WebUtility.HtmlEncode(label))
+              .Append("</div>");
+        }
+        sb.Append("</div>");
+        return sb.ToString();
+    }
+
     private static string ChartToHtml(RenderContext context, XDocument chart)
+    {
+        var palette = Enumerable.Range(1, 6)
+            .Select(index => context.Theme.Color($"accent{index}"))
+            .ToArray();
+        var rendered = OfficeChartRenderer.Render(
+            chart,
+            palette,
+            fill => ColorOf(fill, context));
+        return rendered.Length > 0
+            ? rendered
+            : ChartToHtmlLegacy(context, chart);
+    }
+
+    private static string ChartToHtmlLegacy(RenderContext context, XDocument chart)
     {
         var root = chart?.Root?.Element(C + "chart");
         var plotArea = root?.Element(C + "plotArea");
@@ -1504,30 +1592,27 @@ internal static class PptxToHtml
     private static string ImageUrl(RenderContext context, Dictionary<string, string> rels, string embed, double widthPx)
     {
         if (embed is null || string.IsNullOrEmpty(context.ImageFolder) ||
-            context.ImageCount >= MaxImages || !rels.TryGetValue(embed, out var entry))
+            !rels.TryGetValue(embed, out var entry))
             return null;
 
         var mediaPath = Part(entry).TrimStart('/');
         if (context.Cached(mediaPath) is { } cached)
             return cached;
+        if (context.ImageCount >= MaxImages)
+            return null;
 
         var media = context.Archive.GetEntry(mediaPath);
         if (media is null)
             return null;
 
-        byte[] bytes;
-        using (var stream = media.Open())
-        using (var ms = new MemoryStream())
-        {
-            stream.CopyTo(ms);
-            bytes = ms.ToArray();
-        }
+        var bytes = OfficeImageStore.ReadEntryBytes(media);
+        if (bytes is not { Length: > 0 })
+            return null;
 
         var name = OfficeImageStore.Save(context.ImageFolder, bytes, widthPx, $"img{context.ImageCount}");
         if (name is null)
             return null;
 
-        context.ImageCount++;
         var url = $"https://{context.ImageHost}/{name}";
         context.Cache(mediaPath, url);
         return url;
@@ -2346,11 +2431,6 @@ internal static class PptxToHtml
             : relsPath;
     }
 
-    private static string ErrorHtml(string message) =>
-        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><style>body{margin:0;color:#C42B1C;" +
-        "background:#FFFFFF;font-family:'Segoe UI',sans-serif;padding:24px;font-size:14px}" +
-        "</style></head><body><div>" + message + "</div></body></html>";
-
     private static void AppendCss(StringBuilder sb)
     {
         // v3.17.0: fixed light canvas, independent of the app theme.
@@ -2372,6 +2452,14 @@ internal static class PptxToHtml
         sb.Append(".connector{position:absolute;overflow:visible;transform-origin:center}");
         sb.Append(".smartart-shape{position:absolute;overflow:hidden;box-sizing:border-box}");
         sb.Append(".smartart-text{position:absolute;box-sizing:border-box;overflow:hidden}");
+        sb.Append(".smartart-data{display:grid;gap:8px;padding:10px;box-sizing:border-box;" +
+            "align-content:center;overflow:hidden}");
+        sb.Append(".smartart-data-card{display:flex;align-items:center;justify-content:center;" +
+            "min-width:0;min-height:0;padding:8px 10px;box-sizing:border-box;overflow:hidden;" +
+            "background:rgba(255,255,255,.96);border:1px solid rgba(0,0,0,.14);" +
+            "border-radius:6px;box-shadow:0 1px 3px rgba(0,0,0,.12);color:#1A1A1A;" +
+            "font-size:clamp(9px,1.8vmin,16px);line-height:1.25;text-align:center;" +
+            "overflow-wrap:anywhere}");
         sb.Append(".shape-text{position:relative;z-index:0}");
         sb.Append(".shape p{margin:0}");
         sb.Append(".shape span{white-space:pre-wrap}");
@@ -2386,8 +2474,23 @@ internal static class PptxToHtml
         sb.Append(".chart-svg{display:block;width:100%;height:100%}");
         sb.Append(".chart-grid{stroke:rgba(0,0,0,.10);stroke-width:1}");
         sb.Append(".chart-axis-line{stroke:rgba(0,0,0,.42);stroke-width:1.5}");
+        sb.Append(".chart-secondary-axis-line{stroke:rgba(120,80,0,.55);stroke-width:1.5}");
+        sb.Append(".chart-secondary-axis{fill:#8A6500}");
         sb.Append(".chart-axis{fill:#5F6368;font-size:15px;font-family:'Segoe UI',Arial,sans-serif}");
+        sb.Append(".chart-secondary-axis.chart-axis{fill:#8A6500}");
+        sb.Append(".chart-axis-title{fill:#3F3F3F;font-size:17px;font-weight:600;" +
+            "font-family:'Segoe UI',Arial,sans-serif}");
+        sb.Append(".chart-secondary-title{fill:#8A6500}");
         sb.Append(".chart-data{fill:#4B4B4B;font-size:14px;font-family:'Segoe UI',Arial,sans-serif}");
+        sb.Append(".chart-data-inverse{fill:#FFFFFF;font-weight:600;" +
+            "paint-order:stroke;stroke:rgba(0,0,0,.28);stroke-width:.7px}");
+        sb.Append(".chart-pie-label{fill:#FFFFFF;font-size:16px;font-weight:600;" +
+            "font-family:'Segoe UI',Arial,sans-serif;paint-order:stroke;stroke:rgba(0,0,0,.25);" +
+            "stroke-width:.8px}");
+        sb.Append(".chart-pie-label-outside{fill:#3F3F3F;stroke:#FFFFFF;stroke-width:2px}");
+        sb.Append(".chart-radar-grid{stroke:rgba(0,0,0,.14);stroke-width:1}");
+        sb.Append(".chart-radar-axis{stroke:rgba(0,0,0,.22);stroke-width:1}");
+        sb.Append(".chart-trendline{opacity:.92}");
         sb.Append(".chart-title{fill:#242424;font-size:24px;font-weight:600;" +
             "font-family:'Segoe UI',Arial,sans-serif}");
         sb.Append(".chart-legend{fill:#444444;font-size:15px;" +
@@ -2397,11 +2500,36 @@ internal static class PptxToHtml
         sb.Append(".ppt-table td{border:1px solid rgba(0,0,0,.25);padding:3px 6px;vertical-align:top}");
     }
 
+    private sealed record DesignPart(
+        XDocument Document, Dictionary<string, string> Relationships, IReadOnlyList<XElement> Placeholders);
+
     /// <summary>What one conversion needs to keep around: the archive, the picture folder and the theme.</summary>
     private sealed class RenderContext(
         ZipArchive archive, string imageFolder, string imageHost, ThemeColors theme)
     {
         private readonly Dictionary<string, string> _imageCache = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, DesignPart> _designs = new(StringComparer.Ordinal);
+        private readonly Queue<string> _designOrder = new();
+        private readonly DesignPart _emptyDesign = new(null, new(), []);
+
+        // Reuse read-only layout and master data within this deck only.
+        // Keep the working set bounded even when every slide has its own layout.
+        internal DesignPart Design(string path)
+        {
+            if (path is null)
+                return _emptyDesign;
+            if (_designs.TryGetValue(path, out var part))
+                return part;
+
+            var document = ReadXml(Archive, path);
+            var tree = document?.Root?.Element(P + "cSld")?.Element(P + "spTree");
+            part = new DesignPart(document, ReadRels(Archive, RelsPathFor(path)), PlaceholderShapes(tree));
+            if (_designs.Count >= 8)
+                _designs.Remove(_designOrder.Dequeue());
+            _designOrder.Enqueue(path);
+            _designs.Add(path, part);
+            return part;
+        }
 
         internal ZipArchive Archive { get; } = archive;
 
@@ -2411,7 +2539,7 @@ internal static class PptxToHtml
 
         internal ThemeColors Theme { get; } = theme;
 
-        internal int ImageCount { get; set; }
+        internal int ImageCount => _imageCache.Count;
 
         internal string Cached(string target) => _imageCache.GetValueOrDefault(target);
 

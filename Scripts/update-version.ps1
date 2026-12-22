@@ -7,7 +7,7 @@ if ([string]::IsNullOrWhiteSpace($requestedVersion) -and (Test-Path $versionFile
 
 $requestedMatch = [regex]::Match(
     $requestedVersion,
-    '^(?<version>\d+\.\d+\.\d+)(?<suffix>-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?$')
+    '^(?<version>\d+\.\d+\.\d+)(?<suffix>-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?$')
 $tag = $null
 $informational = $null
 if ($requestedMatch.Success) {
