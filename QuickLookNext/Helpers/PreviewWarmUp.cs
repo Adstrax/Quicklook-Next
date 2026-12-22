@@ -247,7 +247,7 @@ internal static class PreviewWarmUp
                 if (families.Count == 0)
                     return;
 
-                ProcessHelper.WriteLog(
+                System.Diagnostics.Debug.WriteLine(
                     $"Preview warm-up: preparing {families.Count} families " +
                     $"({string.Join(", ", families)})");
 
