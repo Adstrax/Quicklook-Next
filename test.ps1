@@ -458,9 +458,11 @@ if (Test-Path -LiteralPath $warmUpDiag) {
 # fallback chain, so it must be complete).
 $translationFile = Join-Path $root 'QuickLookNext\Translations.config'
 [xml]$translations = Get-Content -LiteralPath $translationFile -Raw
+# Read each file as a whole so calls with a line break before the key are covered.
 $usedUpdateKeys = Get-ChildItem (Join-Path $root 'QuickLookNext') -Recurse -Filter *.cs |
-    Select-String -Pattern 'TranslationHelper\.Get\("(Update_[A-Za-z]+)"' -AllMatches |
-    ForEach-Object { $_.Matches } | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
+    ForEach-Object {
+        [regex]::Matches([string](Get-Content -LiteralPath $_.FullName -Raw), 'TranslationHelper\.Get\(\s*"(Update_[A-Za-z0-9_]+)"')
+    } | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
 Assert ($usedUpdateKeys.Count -gt 0) 'found the update UI string keys'
 foreach ($locale in 'en', 'zh-CN', 'zh-TW') {
     $missingKeys = @($usedUpdateKeys | Where-Object { $null -eq $translations.Translations.$locale.SelectSingleNode($_) })
